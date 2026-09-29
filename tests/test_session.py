@@ -68,6 +68,26 @@ class TmuxSessionSendKeysTests(unittest.TestCase):
         self.assertEqual(literal, ["first line second line third\tline"])
         self.assertEqual(len(submits), 1)
 
+    def test_send_keys_waits_for_codex_paste_settle_before_submit(self):
+        events = []
+
+        def tmux(*args, **kwargs):
+            events.append(("tmux", args))
+            return self._cp(args)
+
+        def sleep(seconds):
+            events.append(("sleep", seconds))
+
+        with patch.object(session, "_tmux", side_effect=tmux), \
+             patch.object(session.time, "sleep", side_effect=sleep):
+            self._bare(())._send_keys("hello")
+
+        literal_i = events.index(("tmux", ("send-keys", "-t", "a2t-test", "-l", "--", "hello")))
+        settle_i = events.index(("sleep", 1.0))
+        enter_i = events.index(("tmux", ("send-keys", "-t", "a2t-test", "Enter")))
+        self.assertLess(literal_i, settle_i)
+        self.assertLess(settle_i, enter_i)
+
     def test_allowed_agent_pane_allows_injection(self):
         calls = []
 

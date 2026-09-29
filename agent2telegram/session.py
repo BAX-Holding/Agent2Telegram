@@ -282,7 +282,7 @@ class TmuxSession:
             text = f"{self._origin}{text}"
         text = sanitize_for_tmux(text)
         _tmux("send-keys", "-t", self.name, "C-u"); time.sleep(0.05)
-        _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(0.15)
+        _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(1.0)
         _tmux("send-keys", "-t", self.name, "Enter")
 
     def _capture(self) -> str:
@@ -305,7 +305,7 @@ class TmuxSession:
             raise SessionError(f"refusing to inject into tmux session '{self.name}': {detail}")
         text = " ".join(sanitize_for_tmux(text).splitlines())
         _tmux("send-keys", "-t", self.name, "C-u"); time.sleep(0.05)
-        _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(0.15)
+        _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(1.0)
         _tmux("send-keys", "-t", self.name, "Enter")
 
     def send(self, text: str) -> str:
