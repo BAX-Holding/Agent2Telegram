@@ -133,6 +133,7 @@ BOT_COMMANDS = [
     {"command": "start", "description": "Intro and what you can send"},
     {"command": "help", "description": "Intro and what you can send"},
     {"command": "status", "description": "Connection and voice status"},
+    {"command": "reset", "description": "Start a fresh agent conversation"},
     {"command": "setkey", "description": "Enable voice (your ElevenLabs API key)"},
     {"command": "voice", "description": "Toggle spoken (voice-note) replies"},
     {"command": "id", "description": "Show your Telegram id"},
@@ -265,13 +266,16 @@ class AttachBridge:
     #: Durable outbox with per-part confirmation. Off by default for objects built without
     #: __init__ (focused tests), which have no queue path to write to.
     _use_durable_outbox = True
+    #: Claude project dirs proven to belong to the driven tmux session (derived from its cwd on a
+    #: lookup that succeeded). The only scope used when tmux stops answering.
+    _verified_claude_dirs: tuple = ()
 
     def __init__(self, cfg: Config, *, client: TelegramClient | None = None) -> None:
         if not cfg.tmux_session:
             raise ValueError("attach mode requires 'tmux_session' in config")
         self.cfg = cfg
         self.tg = client or TelegramClient(cfg.token)
-        self._reaction_seen: dict = {}   # (chat, msg, emoji) -> first reaction timestamp
+        self._reaction_seen: dict = {}   # (chat, msg, actor, emoji) -> monotonic ts of the delivered reaction
         self._allowed = set(cfg.allowed_user_ids)
         self._marker = cfg.progress_marker
         self._origin = cfg.origin_prefix
@@ -485,16 +489,22 @@ class AttachBridge:
         """Newest Claude Code transcript for the driven session, scoped by cwd so it never picks
         up another concurrent Claude session (Claude stores transcripts under a per-cwd project
         dir: ``~/.claude/projects/<cwd-with-slashes-as-dashes>/``)."""
+        return self._newest_claude_for_cwd(self._session_cwd())
+
+    def _newest_claude_for_cwd(self, cwd: str | None) -> Path | None:
         base = Path.home() / ".claude" / "projects"
-        cwd = self._session_cwd()
         dirs: list[Path] = []
         if cwd:
-            for c in {cwd, self._norm(cwd)}:
-                d = base / c.replace("/", "-")
-                if d.is_dir():
-                    dirs.append(d)
+            # Replace (not extend) the verified scope: a recreated session in another cwd must
+            # not keep the previous project trusted, even if its directory does not exist yet.
+            candidates = [base / c.replace("/", "-") for c in {cwd, self._norm(cwd)}]
+            self._verified_claude_dirs = tuple(candidates)
+            dirs = [d for d in candidates if d.is_dir()]
+        elif self._verified_claude_dirs:
+            # tmux is silent: stay inside the project proven by an earlier successful lookup.
+            dirs = [d for d in self._verified_claude_dirs if d.is_dir()]
         if not dirs:
-            return self._newest_under(base) if not cwd else None
+            return None             # no verified project scope → fail closed, never scan all projects
         best, best_m = None, -1.0
         for d in dirs:
             p = self._newest_under(d, "*.jsonl")
@@ -510,23 +520,34 @@ class AttachBridge:
 
         Agents write the transcript on the first message (not at launch), and a session restart
         starts a new one — so we re-check periodically. We switch when a better match appears, but
-        never abandon a transcript we're already on for an in-flight turn. A no-op when the config
-        gives an explicit transcript path (the path resolves to itself)."""
-        if (self.cfg.transcript_path or "").strip().lower() not in ("", "auto"):
-            return                                # explicit path → nothing to re-resolve
+        never abandon a transcript we're already on for an in-flight turn. Auto mode and an explicit
+        transcript directory are re-resolved; an explicit transcript file remains pinned."""
+        tp = (self.cfg.transcript_path or "").strip()
+        if tp and tp.lower() != "auto" and not Path(tp).expanduser().is_dir():
+            return                                # explicit file → nothing to re-resolve
         now = time.monotonic()
         if now - self._last_resolve < 3.0:
             return
         self._last_resolve = now
-        newest = self._resolve_transcript()
-        if not newest or newest == self._transcript:
+        claude_auto = self.cfg.agent == "claude-code" and (not tp or tp.lower() == "auto")
+        previous_scope = tuple(getattr(self, "_verified_claude_dirs", ())) if claude_auto else ()
+        cwd = self._session_cwd() if claude_auto else None
+        newest = self._newest_claude_for_cwd(cwd) if claude_auto else self._resolve_transcript()
+        if not newest:
+            if previous_scope and tuple(getattr(self, "_verified_claude_dirs", ())) != previous_scope:
+                # A recreated tmux session proved a different project scope.  Stop tailing the old
+                # project's transcript while the new session has not written its first log yet.
+                self._transcript = None
+            return
+        if newest == self._transcript:
             return
         # cwd-scoped resolution returns OUR session's own log, so follow it even mid-turn: a new
         # rollout for the same session means the current turn is being written THERE. Blocking the
         # switch while a turn was active caused a ~90s lag (it only switched after the idle timeout)
         # — the first message looked like it took ~2 minutes. Only the cwd-unknown best-effort
         # fallback still avoids jumping away during a live turn.
-        if self._session_cwd() is None and self._transcript is not None and self._turn_active.is_set():
+        cwd = cwd if claude_auto else self._session_cwd()
+        if cwd is None and self._transcript is not None and self._turn_active.is_set():
             return
         log.info("transcript → %s", newest.name)
         self._transcript = newest
@@ -665,7 +686,11 @@ class AttachBridge:
                 continue
             utext = self._reader.user_text(rec)
             if utext and utext.strip():
-                from_tg = utext.lstrip().startswith(self._origins)
+                is_continuation = getattr(
+                    self._reader, "_is_internal_continuation", lambda _text: False
+                )(utext)
+                if not is_continuation:
+                    from_tg = utext.lstrip().startswith(self._origins)
                 last_user_end = min(line_end, size)
         if last_user_end is not None:
             self._tpos = last_user_end
@@ -1320,31 +1345,35 @@ class AttachBridge:
         # Reactions (e.g. ❤️) → quick-feedback line.
         mr = upd.get("message_reaction")
         if mr:
-            if mr.get("user", {}).get("id") not in self._allowed:
+            actor_id = mr.get("user", {}).get("id")
+            if actor_id not in self._allowed:
                 return True
             emojis = "".join(r.get("emoji", "") for r in mr.get("new_reaction", [])
                              if r.get("type") == "emoji")
+            old_emojis = "".join(r.get("emoji", "") for r in mr.get("old_reaction", [])
+                                 if r.get("type") == "emoji")
+            # Legacy callers and tests can construct instances without __init__.
+            # Initialize the reaction cache lazily for those callers.
+            if getattr(self, "_reaction_seen", None) is None:
+                self._reaction_seen = {}
+            if old_emojis and old_emojis != emojis:
+                # The person removed or replaced that reaction, so adding it again is new feedback.
+                old_key = (mr.get("chat", {}).get("id"), mr.get("message_id"), actor_id,
+                           old_emojis)
+                self._reaction_seen.pop(old_key, None)
             if emojis:
                 # Telegram can redeliver the SAME reaction as multiple updates. Without
                 # deduplication each update would ask the agent for another reply.
-                # The reaction itself is identified by chat + message +
-                # emoji, so a repeat of that triple inside a short window is a duplicate, never
+                # The reaction itself is identified by chat + message + actor +
+                # emoji, so a repeat of that identity inside a short window is a duplicate, never
                 # a second opinion. This is identity matching, not guessing from content.
-                key = (mr.get("chat", {}).get("id"), mr.get("message_id"), emojis)
-                now = time.time()
-                # Legacy callers and tests can construct instances without __init__.
-                # Initialize the reaction cache lazily for those callers.
-                if getattr(self, "_reaction_seen", None) is None:
-                    self._reaction_seen = {}
+                key = (mr.get("chat", {}).get("id"), mr.get("message_id"), actor_id, emojis)
+                now = time.monotonic()
                 seen = self._reaction_seen.get(key)
                 if seen is not None and now - seen < REACTION_DEDUP_S:
                     log.info("reaction %s on #%s ignored as a duplicate (%.1fs after the first)",
                              emojis, mr.get("message_id"), now - seen)
                     return True
-                self._reaction_seen[key] = now
-                if len(self._reaction_seen) > 512:      # bound cache growth
-                    for k in sorted(self._reaction_seen, key=self._reaction_seen.get)[:256]:
-                        self._reaction_seen.pop(k, None)
 
                 # A reaction DOES deserve an answer, but a one-liner — being left on read feels
                 # like the bridge swallowed it. The prompt therefore asks for a very short reply.
@@ -1366,7 +1395,14 @@ class AttachBridge:
                     f"(a few words or an emoji), nothing more.")
                 if self.cfg.inbound_sender_label:
                     text = f"{sender_label({'from': mr.get('user'), 'chat': mr.get('chat')}, self.cfg.language)} {text}"
-                return self._inject(text)
+                delivered = self._inject(text)
+                if delivered is not False:
+                    # Do not poison durable retry: a failed tmux write must remain eligible.
+                    self._reaction_seen[key] = now
+                    if len(self._reaction_seen) > 512:      # bound cache growth
+                        for k in sorted(self._reaction_seen, key=self._reaction_seen.get)[:256]:
+                            self._reaction_seen.pop(k, None)
+                return delivered
             return True
 
         msg = upd.get("message") or upd.get("edited_message")
@@ -1686,7 +1722,7 @@ class AttachBridge:
                 "progress, what tools it runs, and the reply. You can also send *photos* and "
                 "*files*, and react with ❤️ as quick feedback.\n\n"
                 f"🎤 Voice transcription: {voice}.\n\n"
-                "Commands: /help · /status · /id · /setkey · /voice")
+                "Commands: /help · /status · /reset · /id · /setkey · /voice")
             return True
         if cmd == "id":
             self.tg.send_message(chat_id, f"Your Telegram id: `{chat_id}`")
@@ -1698,6 +1734,23 @@ class AttachBridge:
                 f"✅ Connected — *{agent}* in tmux session `{self.cfg.tmux_session}`.\n"
                 f"🎤 Voice transcription (ElevenLabs): {voice}\n"
                 f"🗣️ Voice replies (/voice): {replies}")
+            return True
+        if cmd == "reset":
+            reset_command = {"claude-code": "/clear", "codex": "/new"}.get(self.cfg.agent)
+            if reset_command is None:
+                self.tg.send_message(chat_id, f"⚠️ `/reset` is not supported for {agent} attach sessions.")
+                return True
+            try:
+                self._session.inject_raw(reset_command)
+            except Exception as e:
+                log.error("reset failed: %s", e)
+                self.tg.send_message(chat_id, "❌ Could not start a fresh conversation.")
+                return True
+            self.tg.send_message(
+                chat_id,
+                f"✅ Fresh {agent} conversation started. Before using `/reset`, ask the agent to "
+                "save a session summary if the topic should be preserved.",
+            )
             return True
         if cmd == "setkey":
             return self._set_voice_key(arg, chat_id, message_id)
@@ -2521,6 +2574,11 @@ class AttachBridge:
             if not self._turn_active.is_set():
                 self._turn_from_tg = False
             return                              # local TUI turns do not make Telegram inbound busy
+        if ev.kind == "continuation":
+            if self._turn_from_tg:
+                self._turn_active.set()
+                self._last_activity = time.monotonic()
+            return
         if ev.kind == "turn_end":
             self._pending_turn_end = True       # outbound loop finishes the turn after this drain
             return

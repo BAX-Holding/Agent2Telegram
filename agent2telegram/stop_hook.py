@@ -118,6 +118,10 @@ def main() -> None:
     path = payload.get("transcript_path")
     if not path:
         return
+    # A global Stop hook also runs for background workers. Their completion must not end the
+    # parent Telegram turn; the parent resumes when the task-notification reaches its transcript.
+    if "subagents" in Path(path).parts:
+        return
     base = os.path.basename(path)
     # Capture the prompt BEFORE config/tmux discovery can delay the marker write.
     # A later prompt must not make this old Stop look like the end of the new turn.

@@ -80,7 +80,10 @@ class ClaudeStopHookTests(unittest.TestCase):
     def test_parent_transcript_stop_still_marks_the_turn_end(self):
         cfg = {"signal_file": "/tmp/claudia/answer.txt", "claude_session_id": ""}
         mark, _ = self._run_hook("/work/parent-session/parent.jsonl", cfg)
-        mark.assert_called_once_with("/tmp/claudia/answer.txt")
+        mark.assert_called_once()
+        signal, turn = mark.call_args.args
+        self.assertEqual(signal, "/tmp/claudia/answer.txt")
+        self.assertEqual(turn["transcript_path"], "/work/parent-session/parent.jsonl")
 
     def test_subagent_stop_is_ignored_even_for_a_guarded_or_stale_bridge(self):
         sub = "/work/parent-session/subagents/agent-child.jsonl"
