@@ -1,6 +1,6 @@
 """A Telegram turn's answer must arrive even when it lands late or after a harness record.
 
-Live case, 2026-09-02 22:18–22:26 (Genius bridge, `run.log`):
+Reported case, 2026-09-02 22:18–22:26 (attach bridge, `run.log`):
   * 22:19 — the turn ended (Stop hook) before any text was written; the backstop picked the
     PREVIOUS turn's answer as "the final answer", the dedup ledger dropped it, and the log said
     the turn was answered. Nothing reached the user.
@@ -8,7 +8,7 @@ Live case, 2026-09-02 22:18–22:26 (Genius bridge, `run.log`):
     compaction summary (a ``user`` record with ``isCompactSummary``) reset "turn from Telegram";
     the real answer written at 22:25 was then dropped with no log line at all.
 
-Each test names the mutation that makes it red (rodný list červenosti).
+Each test names the mutation that makes it red (regression reproduction).
 """
 import json
 import tempfile
@@ -207,15 +207,15 @@ class TurnStartOffsetSurvivesANewTranscript(unittest.TestCase):
             b = _bridge(d)
             b._turn_tpos = 12_345
             b.cfg.transcript_path = "auto"
-            b._last_resolve = 0.0
-            novy = Path(d) / "novy.jsonl"
-            novy.write_text(_assistant("t1", "x") + "\n", "utf-8")
-            b._resolve_transcript = lambda: novy
+            b._last_resolve = time.monotonic() - 10.0   # not 0.0: on this Python time.monotonic() starts near 0 at process start, and the 3 s guard would skip the re-resolve
+            new_path = Path(d) / "new.jsonl"
+            new_path.write_text(_assistant("t1", "x") + "\n", "utf-8")
+            b._newest_claude_for_cwd = lambda cwd: new_path
             b._session_cwd = lambda: str(Path(d))
             b._maybe_reresolve()
-            self.assertEqual(b._transcript, novy, "the switch itself did not happen")
+            self.assertEqual(b._transcript, new_path, "the switch itself did not happen")
             self.assertNotEqual(b._turn_tpos, 12_345, "a stale offset from the previous transcript survived")
-            self.assertLessEqual(b._turn_tpos, novy.stat().st_size, "the offset points past the new file")
+            self.assertLessEqual(b._turn_tpos, new_path.stat().st_size, "the offset points past the new file")
 
 
 class IdleWindowDependsOnTheHook(unittest.TestCase):

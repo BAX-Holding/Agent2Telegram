@@ -32,6 +32,7 @@ from pathlib import Path
 
 from . import adapters
 from . import readers
+from .background import SubagentWatcher, _epoch as _record_wall_time
 from . import tts
 from .compat import AlreadyRunning, single_instance_lock
 import re
@@ -39,10 +40,22 @@ import re
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 from .config import Config, _state_dir
 from .durable import DurableInbox, DurableOutbox
+from .inbound import sender_label
+from .notices import busy_text, restart_notice
+from .redaction import message_metadata, update_metadata
 from .session import SessionError, TmuxSession
 from .telegram import TelegramClient, TelegramError, is_network_error, split_message
 
 log = logging.getLogger("agent2telegram.attach")
+
+
+class InboundDeferred(Exception):
+    """Delivery has not started; retry without consuming the failure budget.
+
+    Raise only before injection or other non-idempotent work. An uncertain write
+    to the session must never be classified as a safe deferral.
+    """
+
 
 #: Fallback only: how long the transcript may be quiet before we force-end a turn, in case
 #: the Stop-hook turn-end marker never arrives. The marker is the primary, precise signal —
@@ -78,10 +91,12 @@ QUEUE_ACK_COOLDOWN = 30.0
 # How many characters of a quoted message are passed to the agent. Enough to recognise, few
 # enough not to flood the prompt.
 REPLY_QUOTE_CHARS = 300
+# How long a message from another chat waits for the running turn before switching recipient.
+CHAT_SWITCH_MAX_WAIT = 1800.0
+CHAT_SWITCH_POLL = 0.5
 
-#: Jak dlouho po první reakci považovat tutéž reakci na tutéž zprávu za duplicitu.
-#: Telegram jich 2026-08-26 poslal šest během 13 sekund. Okno je krátké, aby se nezahodila
-#: reakce, kterou uživatel opravdu sundá a znovu dá.
+#: Deduplicate repeated deliveries of the same reaction on the same message.
+#: Keep the window short so a user can remove and intentionally add a reaction again.
 REACTION_DEDUP_S = 60.0
 #: How often we re-assert the "typing…" chat action (Telegram shows it for ~5s). Kept well
 #: under that window so a turn never shows a gap, even right after a sent message clears it.
@@ -91,6 +106,12 @@ TYPING_INTERVAL = 1.5
 # (especially after a reset/reconnect), so give the final assistant text a short chance to land.
 BACKSTOP_RETRY_ATTEMPTS = 5
 BACKSTOP_RETRY_DELAY = 0.35
+
+#: Background progress (opt-in, Claude Code): how often the sub-agent watcher polls, and how old a
+#: transcript record may be to still count as live work. Records older than this — or written
+#: before the bridge started — are history being replayed, never shown as a status bubble.
+BACKGROUND_TICK = 2.0
+BACKGROUND_LIVE_WINDOW = 120.0
 
 #: Codex only: hold the first scraped tool bubble until the turn's intro text has been forwarded
 #: (agents usually say what they'll do, THEN call the tool). The scraper is live but the Codex
@@ -132,8 +153,7 @@ VOICE_MODE_HINT = (
 #: Above this length a reply is sent as TEXT even in voice mode — reading a two-page analysis
 #: aloud is worse than scannable text (and a >~45 s voice note is unwieldy). The agent is asked
 #: to keep spoken replies short; this is the backstop when it doesn't.
-# Ceiling for reading aloud. 600 → 1200 (2026-08-01) → 6000 (2026-09-05, Petr: "klidně pět
-# minut, ať to má délku skoro jako podcast, když řídíme"). Roughly five minutes of Czech speech.
+# Ceiling for reading aloud: roughly five minutes of Czech speech.
 # Still a BACKSTOP: the hint asks the agent to stay short unless a long narration was requested.
 VOICE_MAX_CHARS = 6000
 
@@ -232,16 +252,30 @@ def _in_test_run() -> bool:
 
 class AttachBridge:
     _turn_end_backstop_enabled = True
+    _group_reply = None          # last group-bound text, held until the turn ends
+    _group_files = ()            # native file-tool attachments held for the same turn
+    _group_end_confirmed = False
+    # Background progress state. Class-level defaults so objects built without __init__
+    # (focused tests) behave as "feature off, nothing shown".
+    _bg_status = False          # the status bubble belongs to a turn NOT started from Telegram
+    _bg_status_last = 0.0       # monotonic ts of that turn's last tool call
+    _bg_arm = None              # (transcript, size at start/switch): only records after it are live
+    _rec_live = False           # the transcript record being handled is live background work
+    _bg_watcher = None          # SubagentWatcher (sub-agent progress message)
+    _bg_state_path = None
     #: Durable outbox with per-part confirmation. Off by default for objects built without
     #: __init__ (focused tests), which have no queue path to write to.
     _use_durable_outbox = True
+    #: Claude project dirs proven to belong to the driven tmux session (derived from its cwd on a
+    #: lookup that succeeded). The only scope used when tmux stops answering.
+    _verified_claude_dirs: tuple = ()
 
     def __init__(self, cfg: Config, *, client: TelegramClient | None = None) -> None:
         if not cfg.tmux_session:
             raise ValueError("attach mode requires 'tmux_session' in config")
         self.cfg = cfg
         self.tg = client or TelegramClient(cfg.token)
-        self._reaction_seen: dict = {}   # (chat, msg, emoji) -> čas první reakce
+        self._reaction_seen: dict = {}   # (chat, msg, actor, emoji) -> monotonic ts of the delivered reaction
         self._allowed = set(cfg.allowed_user_ids)
         self._marker = cfg.progress_marker
         self._origin = cfg.origin_prefix
@@ -257,6 +291,8 @@ class AttachBridge:
         # long thinking and off exactly at turn end). Codex needs none — its rollout records
         # task_complete, so the reader signals turn end directly.
         self._turn_end = (self._signal.parent / "turn_end") if self._signal else None
+        # Registration alone does not prove that the running Claude session loaded its hook.
+        self._claude_hook_ready = cfg.agent != 'claude-code'
         # Outbound-loop heartbeat: touched at the end of every forward cycle (see _outbound_loop).
         # The process and the inbound poller can stay alive while forwarding is wedged — a blocking
         # send or a persistent exception freezes replies silently. A watchdog notices this file go
@@ -271,6 +307,7 @@ class AttachBridge:
         expected_agent_commands = _expected_agent_commands(cfg)
         self._session = TmuxSession([], name=cfg.tmux_session, cwd=Path.home(),
                                     origin_prefix=cfg.origin_prefix, boot_wait=0,
+                                    enter_verify_timeout=cfg.enter_verify_timeout,
                                     expected_agent_commands=expected_agent_commands)
         self._stop = threading.Event()
         self._init_inbound_worker_state()
@@ -303,6 +340,8 @@ class AttachBridge:
         # Persist the bubble's message_id so a restart/crash mid-turn can delete the orphan it
         # would otherwise leave behind in the chat.
         self._status_path = (self._signal.parent / "status_bubble") if self._signal else None
+        # Same for the background progress message (per bridge, like the heartbeat).
+        self._bg_state_path = (self._signal.parent / f"background_progress_{_slug}") if self._signal else None
         self._seen_tools: set = set()
         self._tui_seen: set = set()          # Codex TUI scrape: tool lines already shown this turn
         self._turn_text_sent = False         # has any text been forwarded this turn (bubble gate)
@@ -377,9 +416,8 @@ class AttachBridge:
 
         The cwd is not enough to tell sessions apart: every agent on a box tends to run from the
         same home directory, so when a *sibling* agent restarted, its rollout became the newest
-        one "for our cwd" and the bridge tailed the wrong session (2026-09-04: Sol's bridge
-        followed Longevity's rollout for ten minutes, then jumped back and replayed 22 old
-        messages as the answer to "jsi tam?")."""
+        one "for our cwd" and the bridge tailed the wrong session, then jumped back and
+        replayed old messages as the answer to a new request."""
         try:
             out = subprocess.run(
                 ["tmux", "list-panes", "-t", self.cfg.tmux_session, "-F", "#{pane_pid}"],
@@ -451,16 +489,22 @@ class AttachBridge:
         """Newest Claude Code transcript for the driven session, scoped by cwd so it never picks
         up another concurrent Claude session (Claude stores transcripts under a per-cwd project
         dir: ``~/.claude/projects/<cwd-with-slashes-as-dashes>/``)."""
+        return self._newest_claude_for_cwd(self._session_cwd())
+
+    def _newest_claude_for_cwd(self, cwd: str | None) -> Path | None:
         base = Path.home() / ".claude" / "projects"
-        cwd = self._session_cwd()
         dirs: list[Path] = []
         if cwd:
-            for c in {cwd, self._norm(cwd)}:
-                d = base / c.replace("/", "-")
-                if d.is_dir():
-                    dirs.append(d)
+            # Replace (not extend) the verified scope: a recreated session in another cwd must
+            # not keep the previous project trusted, even if its directory does not exist yet.
+            candidates = [base / c.replace("/", "-") for c in {cwd, self._norm(cwd)}]
+            self._verified_claude_dirs = tuple(candidates)
+            dirs = [d for d in candidates if d.is_dir()]
+        elif self._verified_claude_dirs:
+            # tmux is silent: stay inside the project proven by an earlier successful lookup.
+            dirs = [d for d in self._verified_claude_dirs if d.is_dir()]
         if not dirs:
-            return self._newest_under(base) if not cwd else None
+            return None             # no verified project scope → fail closed, never scan all projects
         best, best_m = None, -1.0
         for d in dirs:
             p = self._newest_under(d, "*.jsonl")
@@ -485,19 +529,31 @@ class AttachBridge:
         if now - self._last_resolve < 3.0:
             return
         self._last_resolve = now
-        newest = self._resolve_transcript()
-        if not newest or newest == self._transcript:
+        claude_auto = self.cfg.agent == "claude-code" and (not tp or tp.lower() == "auto")
+        previous_scope = tuple(getattr(self, "_verified_claude_dirs", ())) if claude_auto else ()
+        cwd = self._session_cwd() if claude_auto else None
+        newest = self._newest_claude_for_cwd(cwd) if claude_auto else self._resolve_transcript()
+        if not newest:
+            if previous_scope and tuple(getattr(self, "_verified_claude_dirs", ())) != previous_scope:
+                # A recreated tmux session proved a different project scope.  Stop tailing the old
+                # project's transcript while the new session has not written its first log yet.
+                self._transcript = None
+            return
+        if newest == self._transcript:
             return
         # cwd-scoped resolution returns OUR session's own log, so follow it even mid-turn: a new
         # rollout for the same session means the current turn is being written THERE. Blocking the
         # switch while a turn was active caused a ~90s lag (it only switched after the idle timeout)
         # — the first message looked like it took ~2 minutes. Only the cwd-unknown best-effort
         # fallback still avoids jumping away during a live turn.
-        if self._session_cwd() is None and self._transcript is not None and self._turn_active.is_set():
+        cwd = cwd if claude_auto else self._session_cwd()
+        if cwd is None and self._transcript is not None and self._turn_active.is_set():
             return
         log.info("transcript → %s", newest.name)
         self._transcript = newest
+        self._transcript_turn_id = ""
         self._seek_to_turn()
+        self._arm_background()
 
     def _seek_to_turn(self) -> None:
         """Position the cursor in a freshly adopted transcript so that only the CURRENT turn is
@@ -592,7 +648,11 @@ class AttachBridge:
             self._tpos = self._transcript.stat().st_size
             if self._sent_keys:
                 self._resume_position()
+        self._arm_background()              # everything already in the transcript is history
         self._cleanup_orphan_status()       # remove a bubble orphaned by a prior crash/restart
+        self._start_background()
+        if self.cfg.restart_notice and self._session._pane_ok()[0]:
+            restart_notice(self, self._owner_chat)
         # Typing runs in its own thread so a flood-control sleep in the send path never starves it.
         threading.Thread(target=self._outbound_loop, daemon=True).start()
         threading.Thread(target=self._typing_loop, daemon=True).start()
@@ -684,7 +744,11 @@ class AttachBridge:
         inbox = getattr(self, "_inbox", None)
         if inbox is None:
             try:
-                inbox = DurableInbox(self._offset_file.parent)
+                # An accepted update can wait behind a live turn indefinitely.
+                # Capacity and real delivery failures bound the queue; age alone
+                # must not turn a waiting message into a permanent failure.
+                inbox = DurableInbox(self._offset_file.parent,
+                                     pending_retention_seconds=float("inf"))
             except Exception as e:                     # must not break message intake
                 log.error("could not open the durable inbox: %s", e)
                 inbox = None
@@ -767,7 +831,8 @@ class AttachBridge:
         try:
             update_id = int(raw_id)
         except (TypeError, ValueError):
-            log.warning("skipping malformed Telegram update without a valid update_id: %r", upd)
+            log.warning("skipping malformed Telegram update without a valid update_id: %s",
+                        update_metadata(upd))
             return offset
         next_offset = max(offset, update_id + 1) if update_id is not None else offset
         if update_id is not None and update_id < offset:
@@ -802,31 +867,18 @@ class AttachBridge:
         self._maybe_ack_queued(upd)
         # Log EVERY accepted incoming message. Without this, "I wrote and nothing happened"
         # cannot be answered from the log: there was no record that the message ever arrived
-        # (gap found 2026-08-02). Content is truncated and never includes attachments' bytes.
-        msg = upd.get("message") or upd.get("edited_message") or {}
-        if msg.get("voice") or msg.get("audio"):
-            kind = "voice"
-        elif msg.get("photo") or msg.get("document"):
-            kind = "file"
-        elif upd.get("message_reaction"):
-            kind = "reaction"
-        else:
-            kind = "text"
-        preview = (msg.get("text") or msg.get("caption") or "").replace("\n", " ")[:40]
-        # Whether it was a reply to a specific message matters for later diagnosis: the agent
-        # gets that context, so the log must show it too (otherwise the two cannot be matched up).
-        replied_to = msg.get("reply_to_message") or {}
-        quoted = (replied_to.get("text") or replied_to.get("caption") or "").replace("\n", " ")[:30]
-        if quoted:
-            log.info("IN  id=%s update=%s kind=%s reply_to=%r %r",
-                     record_id, update_id, kind, quoted, preview)
-        else:
-            log.info("IN  id=%s update=%s kind=%s %r", record_id, update_id, kind, preview)
+        # (gap found 2026-08-02). IDs and a full-text fingerprint preserve correlation without
+        # storing any message/quoted-message content or attachment bytes in the operational log.
+        log.info("IN  id=%s update=%s %s", record_id, update_id, update_metadata(upd))
         self._submit_inbound_update(upd, record_id)
         self._mark_update_processed(update_id)
         return next_offset
 
     # ---- durable outbound delivery (never drop a reply) --------------------
+    def _interim_allowed(self, chat: int | None) -> bool:
+        """Telegram group/supergroup ids are negative. Apply policy to the actual destination."""
+        return chat is None or chat >= 0 or getattr(self.cfg, "group_interim", False) is True
+
     def _load_queue(self) -> list:
         if self._queue_path is None or not self._queue_path.exists():
             return []
@@ -853,8 +905,11 @@ class AttachBridge:
         except OSError:
             pass
 
-    def _enqueue(self, text: str, key: str | None, *, turn_text: bool = True) -> None:
+    def _enqueue(self, text: str, key: str | None, *, turn_text: bool = True,
+                 chat: "int | None" = None) -> None:
         item = {"text": text, "key": key}
+        if chat is not None:
+            item["chat"] = chat
         if not turn_text:
             item["turn_text"] = False
         self._pending_send.append(item)
@@ -862,18 +917,45 @@ class AttachBridge:
         if turn_text:
             self._turn_text_sent = True
 
+    def _route_group_marker(self, text: str) -> tuple[str, "int | None"]:
+        """Return (text, recipient) for one reply.
+
+        A reply that starts with `group_marker` goes to the first allowed group (marker stripped)
+        – but ONLY while the current turn belongs to the owner's own private chat. Model text must
+        never pick a recipient on its own: from a group turn, or from any other user's DM, the
+        marker is ignored and the reply stays where the turn came from (security audit
+        2026-10-10, finding bridge-reply-routing). The recipient is returned for THIS reply only;
+        `_owner_chat` is not changed, so later parts of the turn cannot drift into the group.
+        """
+        target = self._owner_chat
+        marker = getattr(self.cfg, "group_marker", "") or ""
+        groups = getattr(self.cfg, "allowed_group_ids", []) or []
+        if not marker or not groups or not text:
+            return text, target
+        stripped = text.lstrip()
+        if not stripped.lower().startswith(marker.lower()):
+            return text, target
+        stripped = stripped[len(marker):].lstrip()
+        owner = self.cfg.allowed_user_ids[0] if self.cfg.allowed_user_ids else None
+        if owner is None or self._owner_chat != owner:
+            log.warning("group marker ignored: the turn is not from the owner's private chat")
+            return stripped, target
+        log.info("group marker → reply routed to the configured group")
+        return stripped, groups[0]
+
     def _send_final(self, text: str, key: str | None = None, *, turn_text: bool = True) -> None:
         """Forward one reply RELIABLY. Marks the dedup ledger only AFTER a confirmed send; on any
         send failure the reply is queued to disk and the outbound loop keeps retrying until Telegram
         confirms. Order is preserved: if anything is already queued, this appends behind it."""
-        if self._owner_chat is None or (not text and not getattr(self, "_pending_files", None)):
+        text, target = self._route_group_marker(text)
+        if target is None or (not text and not getattr(self, "_pending_files", None)):
             return
         if key and key in self._sent_keys:
             return
         # Voice-reply mode: speak the reply as a Telegram voice note. Best-effort ENHANCEMENT —
         # a too-long reply or ANY failure falls straight through to the durable TEXT path below,
         # so voice mode can NEVER make a reply not arrive (that is the whole point of v2).
-        if (turn_text and text and self._voice_reply_on()
+        if (turn_text and text and self._voice_reply_on() and target == self._owner_chat
                 and not (self.cfg.file_marker and self.cfg.file_marker.lower() in text.lower())):
             if len(text) > VOICE_MAX_CHARS:
                 text = f"{text}\n\n🗣️→📝 (too long to read aloud — sent as text)"
@@ -891,6 +973,9 @@ class AttachBridge:
             text, files = self._extract_files(text)
             if files:
                 self._pending_files = getattr(self, "_pending_files", []) + files
+                if not self._interim_allowed(target):
+                    # Recovery can re-read markers already collected while withholding narration.
+                    self._pending_files = list(dict.fromkeys(self._pending_files))
             if not text and self._ensure_outbox() is None:
                 # Only without the durable queue do we take the old path. EVERY attachment-only
                 # reply used to slip through here: _flush_files clears the path from memory before
@@ -906,7 +991,7 @@ class AttachBridge:
             chunks = split_message(text) if text else []
             files = list(getattr(self, "_pending_files", []) or [])
             try:
-                outbox.enqueue(chunks, files, key)
+                outbox.enqueue(chunks, files, key, chat=target)
             except Exception as e:
                 log.error("could not persist the outgoing reply, falling back to the old path: %s", e)
             else:
@@ -917,20 +1002,25 @@ class AttachBridge:
                     self._turn_text_sent = True
                 return
 
+        # Subclasses (sandbox-agent RoutedDelivery) override _enqueue with the original
+        # signature and bind the recipient themselves – pass `chat` only when it differs.
+        extra = {"chat": target} if target != self._owner_chat else {}
         if self._pending_send:                       # something already waiting → keep FIFO order
-            self._enqueue(text, key, turn_text=turn_text)
+            self._enqueue(text, key, turn_text=turn_text, **extra)
             return
         try:
-            self.tg.send_message(self._owner_chat, text)
+            self.tg.send_message(target, text)
         except Exception as e:                        # network reset, 5xx after retries, etc.
-            log.warning("forward failed → queued for re-delivery: %s", e)
-            self._enqueue(text, key, turn_text=turn_text)
+            log.warning("forward failed → queued for re-delivery: error=%s %s",
+                        type(e).__name__, message_metadata(text))
+            self._enqueue(text, key, turn_text=turn_text, **extra)
             return
         if key:
             self._mark_sent(key)
         if turn_text:
             self._turn_text_sent = True
-        log.info("FWD (send, legacy path) %r", text[:40].replace("\n", " "))
+        log.info("FWD (send, legacy path) id=%s %s", key,
+                 message_metadata(text, attachments=len(getattr(self, "_pending_files", []) or [])))
         self._flush_files()
 
     def _ensure_outbox(self) -> "DurableOutbox | None":
@@ -975,18 +1065,23 @@ class AttachBridge:
             rec = outbox.head()
             if rec is None:
                 break
+            # The recipient was bound when the reply was queued. Using the CURRENT chat here sent a
+            # private reply into a group once a group message arrived in between (audit
+            # 2026-10-10). Legacy records without a stored chat keep the old behaviour.
+            chat = rec.chat if rec.chat is not None else self._legacy_chat()
             # Parts already confirmed by Telegram are NOT resent — only the remaining ones.
             for index, chunk in rec.pending_chunks:
                 try:
-                    self.tg.send_message(self._owner_chat, chunk)
+                    self.tg.send_message(chat, chunk)
                 except Exception as e:
-                    log.warning("delivery of part %d still failing: %s", index, e)
+                    log.warning("delivery of part %d still failing: error=%s %s",
+                                index, type(e).__name__, message_metadata(chunk))
                     return
                 outbox.mark_chunk_sent(rec.record_id, index)
-            vzdano = False
+            gave_up = False
             for file_path in rec.pending_files:
                 try:
-                    self._send_one_file(file_path)
+                    self._send_one_file(file_path, chat)
                 except Exception as e:
                     # Bounded retries: without them one bad attachment (over the size limit,
                     # a deleted file, HTTP 400) would hold the head of the FIFO queue forever
@@ -1001,46 +1096,50 @@ class AttachBridge:
                         # review round. The whole record goes to dead-letter: it leaves the queue
                         # (so it does not clog it) but stays traceable, including which parts
                         # did get delivered.
-                        self._report_permanent_refusal(Path(file_path).name, str(e))
+                        self._report_permanent_refusal(Path(file_path).name, str(e), chat)
                         outbox.give_up(rec.record_id, f"attachment {file_path}: {e}")
                         log.error("attachment %s gave up after %d attempts → dead-letter",
                                   file_path, attempts)
-                        vzdano = True
+                        gave_up = True
                         break
                     return
                 outbox.mark_file_sent(rec.record_id, file_path)
-            if vzdano:
+            if gave_up:
                 continue          # the record is in dead-letter, the queue moves on
             if rec.key and not self._mark_sent(rec.key):
                 # The ledger write failed → the record STAYS in the queue. Delivered parts are
                 # marked, so they are not resent; the next cycle just tries to finish it.
                 return
             outbox.done(rec.record_id)
-            # The record id and a text preview are logged ON PURPOSE: on 2026-08-01 the user
+            # The record id and a content-free fingerprint are logged ON PURPOSE: the user
             # received one reply twice and the log could not tell whether it was the same
             # message delivered twice or two different ones. Without that, any fix is a guess.
-            preview = (rec.chunks[0][:40] if rec.chunks else "(files only)").replace("\n", " ")
-            log.info("FWD (delivered) id=%s %d parts, %d attachments %r",
-                     rec.record_id, len(rec.chunks), len(rec.files), preview)
+            log.info("FWD (delivered) id=%s %d parts, %s", rec.record_id, len(rec.chunks),
+                     message_metadata("".join(rec.chunks), kind="text" if rec.chunks else "file",
+                                      attachments=len(rec.files)))
 
         while self._pending_send and self._owner_chat is not None:
             item = self._pending_send[0]
+            chat = item.get("chat", self._legacy_chat())
             try:
-                self.tg.send_message(self._owner_chat, item.get("text", ""))
+                self.tg.send_message(chat, item.get("text", ""))
             except Exception as e:
-                log.warning("re-delivery still failing (%d queued): %s", len(self._pending_send), e)
+                log.warning("re-delivery still failing (%d queued): error=%s %s",
+                            len(self._pending_send), type(e).__name__,
+                            message_metadata(str(item.get("text", ""))))
                 return
             self._pending_send.pop(0)
             self._persist_queue()
             if item.get("key"):
                 self._mark_sent(item["key"])
-            log.info("FWD (re-delivered) %r", str(item.get("text", ""))[:30])
+            log.info("FWD (re-delivered) id=%s %s", item.get("key"),
+                     message_metadata(str(item.get("text", ""))))
 
     # ---- inbound (Telegram → session) -------------------------------------
     def _init_inbound_worker_state(self) -> None:
         self._inbound_queue = queue.Queue()
         self._inbound_worker_started = False
-        self._inbound_worker_lock = threading.Lock()
+        self._inbound_worker_lock = threading.RLock()
 
     def _ensure_inbound_worker_state(self) -> None:
         # Focused tests may construct the object without AttachBridge.__init__.
@@ -1049,7 +1148,7 @@ class AttachBridge:
         if not hasattr(self, "_inbound_worker_started"):
             self._inbound_worker_started = False
         if not hasattr(self, "_inbound_worker_lock"):
-            self._inbound_worker_lock = threading.Lock()
+            self._inbound_worker_lock = threading.RLock()
 
     def _start_inbound_worker(self) -> None:
         self._ensure_inbound_worker_state()
@@ -1061,9 +1160,19 @@ class AttachBridge:
 
     def _submit_inbound_update(self, upd: dict, record_id: str | None = None) -> None:
         self._start_inbound_worker()
-        if record_id:
-            self._inbound_inflight().add(record_id)
-        self._inbound_queue.put((upd, record_id))
+        self._ensure_inbound_worker_state()
+        with self._inbound_worker_lock:
+            if record_id:
+                if record_id in self._inbound_inflight():
+                    return
+                # Recovery can claim and even finish this record after reserve() but
+                # before the poller reaches submit (a receipt HTTP call is in between).
+                # Recheck disk under the same lock as completion, not a stale snapshot.
+                inbox = getattr(self, '_inbox', None)
+                if inbox is not None and not any(r.record_id == record_id for r in inbox.pending()):
+                    return
+                self._inbound_inflight().add(record_id)
+            self._inbound_queue.put((upd, record_id))
 
     def _inbound_inflight(self) -> set:
         """Records currently in flight in the in-memory queue. Without this bookkeeping a
@@ -1107,24 +1216,45 @@ class AttachBridge:
             except queue.Empty:
                 continue
             upd, record_id = item if isinstance(item, tuple) else (item, None)
+            settled = False
             try:
-                delivered = self._handle(upd)
-            except Exception as e:
-                log.exception("inbound worker error: %s", e)
-                self._inbound_failed(record_id, str(e))
-            else:
-                # `_handle` returns False when the message never reached the session. Both cases
-                # used to just call task_done and the message vanished — that is audit finding B.
-                if delivered is not False:
-                    log.info("IN  delivered to session id=%s", record_id)
-                if delivered is False:
-                    self._inbound_failed(record_id, "not delivered to the session")
-                else:
-                    self._inbound_done(record_id)
+                delay = 1.0
+                while not self._stop.is_set():
+                    try:
+                        delivered = self._handle(upd)
+                    except InboundDeferred:
+                        # Keep FIFO ownership and the original durable record. A busy
+                        # destination has not attempted delivery and cannot exhaust retries.
+                        log.info("IN  delivery deferred id=%s retry_in=%.1fs", record_id, delay)
+                        self._stop.wait(delay)
+                        delay = min(delay * 2, 30.0)
+                        continue
+                    except Exception as e:
+                        log.error("inbound worker error: error=%s id=%s %s",
+                                  type(e).__name__, record_id, update_metadata(upd))
+                        self._inbound_failed(record_id, str(e))
+                    else:
+                        if delivered is False:
+                            if self._stop.is_set():
+                                break  # Shutdown while waiting: replay the unchanged record.
+                            self._inbound_failed(record_id, "not delivered to the session")
+                        else:
+                            log.info("IN  delivered to session id=%s", record_id)
+                            self._inbound_done(record_id)
+                    settled = True
+                    break
             finally:
+                if not settled:
+                    with self._inbound_worker_lock:
+                        self._inbound_inflight().discard(record_id)
                 self._inbound_queue.task_done()
 
     def _inbound_done(self, record_id: str | None) -> None:
+        self._ensure_inbound_worker_state()
+        with self._inbound_worker_lock:
+            self._complete_inbound_record(record_id)
+
+    def _complete_inbound_record(self, record_id: str | None) -> None:
         # ORDER MATTERS. Removing the record from the in-flight set BEFORE deleting it from the
         # inbox leaves a window where it is "not in flight" and still "pending on disk" — and a
         # concurrent _replay_pending_inbound() lands exactly there and submits the message a
@@ -1201,7 +1331,7 @@ class AttachBridge:
                 try:
                     offset = self._handle_update_once(upd, offset)
                 except Exception as e:
-                    log.exception("inbound error: %s", e)
+                    log.error("inbound error: error=%s %s", type(e).__name__, update_metadata(upd))
 
     def _handle(self, upd: dict) -> bool:
         """Handle one update. Returns False ONLY when the message was not delivered to the session.
@@ -1209,7 +1339,8 @@ class AttachBridge:
         The return value drives the durable inbox: True = handled, the record may go; False = not
         delivered, the record stays and is retried. So every "nothing to do" branch returns True —
         retrying them is pointless. False comes solely from a failed write to tmux, exactly what
-        retrying cures.
+        retrying cures. Adapters may raise InboundDeferred before delivery starts to wait without
+        consuming the failure budget.
         """
         # Reactions (e.g. ❤️) → quick-feedback line.
         mr = upd.get("message_reaction")
@@ -1221,20 +1352,21 @@ class AttachBridge:
                              if r.get("type") == "emoji")
             old_emojis = "".join(r.get("emoji", "") for r in mr.get("old_reaction", [])
                                  if r.get("type") == "emoji")
-            # Focused tests and older callers may construct an instance without __init__.
+            # Legacy callers and tests can construct instances without __init__.
+            # Initialize the reaction cache lazily for those callers.
             if getattr(self, "_reaction_seen", None) is None:
                 self._reaction_seen = {}
             if old_emojis and old_emojis != emojis:
+                # The person removed or replaced that reaction, so adding it again is new feedback.
                 old_key = (mr.get("chat", {}).get("id"), mr.get("message_id"), actor_id,
                            old_emojis)
                 self._reaction_seen.pop(old_key, None)
             if emojis:
-                # Telegram can emit the SAME reaction several times in a row: on 2026-08-26 one
-                # ❤️ arrived as six separate updates within 13 seconds (update_id 36303177-182),
-                # so the agent was asked for a one-line answer six times and the user got a
-                # burst of cat emojis. The reaction itself is identified by chat + message +
-                # actor + emoji, so a repeat of that identity inside a short window is a duplicate,
-                # never a second opinion. This is identity matching, not guessing from content.
+                # Telegram can redeliver the SAME reaction as multiple updates. Without
+                # deduplication each update would ask the agent for another reply.
+                # The reaction itself is identified by chat + message + actor +
+                # emoji, so a repeat of that identity inside a short window is a duplicate, never
+                # a second opinion. This is identity matching, not guessing from content.
                 key = (mr.get("chat", {}).get("id"), mr.get("message_id"), actor_id, emojis)
                 now = time.monotonic()
                 seen = self._reaction_seen.get(key)
@@ -1242,6 +1374,7 @@ class AttachBridge:
                     log.info("reaction %s on #%s ignored as a duplicate (%.1fs after the first)",
                              emojis, mr.get("message_id"), now - seen)
                     return True
+
                 # A reaction DOES deserve an answer, but a one-liner — being left on read feels
                 # like the bridge swallowed it. The prompt therefore asks for a very short reply.
                 #
@@ -1256,14 +1389,17 @@ class AttachBridge:
                 self._begin_turn()
                 if not turn_running:
                     self._turn_is_reaction = True
-                delivered = self._inject(
+                text = (
                     f"{emojis} reacted {emojis} to your message #{mr.get('message_id')} "
                     f"— quick feedback. Always answer, but with ONE very short line "
                     f"(a few words or an emoji), nothing more.")
+                if self.cfg.inbound_sender_label:
+                    text = f"{sender_label({'from': mr.get('user'), 'chat': mr.get('chat')}, self.cfg.language)} {text}"
+                delivered = self._inject(text)
                 if delivered is not False:
                     # Do not poison durable retry: a failed tmux write must remain eligible.
                     self._reaction_seen[key] = now
-                    if len(self._reaction_seen) > 512:  # bounded memory
+                    if len(self._reaction_seen) > 512:      # bound cache growth
                         for k in sorted(self._reaction_seen, key=self._reaction_seen.get)[:256]:
                             self._reaction_seen.pop(k, None)
                 return delivered
@@ -1277,6 +1413,28 @@ class AttachBridge:
         if user_id not in self._allowed:
             self.tg.send_message(chat_id, "⛔ Not authorized.")
             return True
+        chat_type = (msg.get("chat") or {}).get("type")
+        in_group = chat_type in ("group", "supergroup")
+        groups = getattr(self.cfg, "allowed_group_ids", []) or []
+        if in_group:
+            log.info("IN  group chat=%s from=%s", chat_id, user_id)
+            if groups and chat_id not in groups:
+                return True                      # foreign group: silent, never routed
+        elif user_id in (getattr(self.cfg, "group_only_user_ids", []) or []):
+            self.tg.send_message(chat_id, "⛔ Not authorized here – please use the shared group.")
+            return True
+
+        from .mentions import accepts_message
+        if not accepts_message(self.cfg, msg):
+            return True
+        if self.cfg.reply_to_origin_chat:
+            # Replies follow the chat the last AUTHORIZED message came from (DM or group). The
+            # session has ONE conversation, so a message from another chat must not switch the
+            # recipient while a turn is still answering the previous chat – the rest of that
+            # answer would land in the wrong conversation (audit 2026-10-10). Wait for the turn
+            # to end first; the inbound worker is FIFO, so order is preserved.
+            self._wait_for_turn_before_chat_switch(chat_id)
+            self._owner_chat = chat_id
 
 
         # Bridge-level slash commands (e.g. /start, /help) are answered here instead of being
@@ -1312,12 +1470,47 @@ class AttachBridge:
                 # Tell the agent to write for the EAR, not the eye. This is the core of voice
                 # mode — the model phrases speakable text far better than any post-processing.
                 text = f"{VOICE_MODE_HINT}\n{text}"
+            if self.cfg.inbound_sender_label:
+                text = f"{sender_label(msg, self.cfg.language)} {text}"
             text = self._limit_inbound_prompt(text, chat_id)
             if not text:
                 return True
             self._begin_turn()
             return self._inject(text)
         return True
+
+    def _legacy_chat(self) -> "int | None":
+        """Recipient of a queued record from before recipients were stored. Never the CURRENT
+        chat (that may be a group that wrote later): only the owner's DM, which is where every
+        reply went before group routing existed. Without reply_to_origin_chat nothing changes."""
+        if getattr(self.cfg, "reply_to_origin_chat", False) and self.cfg.allowed_user_ids:
+            return self.cfg.allowed_user_ids[0]
+        return self._owner_chat
+
+    def _wait_for_turn_before_chat_switch(self, chat_id: int) -> None:
+        active = getattr(self, "_turn_active", None)
+        if self._owner_chat == chat_id or active is None or not active.is_set():
+            return
+        log.info("IN  chat %s waits: a turn for another chat is still running", chat_id)
+        stop = getattr(self, "_stop", None)
+        deadline = time.monotonic() + CHAT_SWITCH_MAX_WAIT
+        warned = False
+        # FAIL-CLOSED: the recipient never switches while the old turn is still active, however
+        # long it runs – a timeout that switched anyway re-opened the leak (audit 2026-10-10,
+        # second run). A long wait is reported loudly instead, once, to the waiting chat.
+        while active.is_set() and not (stop is not None and stop.is_set()):
+            if not warned and time.monotonic() >= deadline:
+                warned = True
+                log.error("IN  chat %s still waiting after %.0fs: the previous turn has not ended",
+                          chat_id, CHAT_SWITCH_MAX_WAIT)
+                try:
+                    from .notices import waiting_for_turn_end_text
+                    if self._interim_allowed(chat_id):
+                        self.tg.send_message(chat_id, busy_text(self.cfg) if self._busy_for_notice()
+                                             else waiting_for_turn_end_text(self.cfg))
+                except Exception as e:
+                    log.warning("could not report the long wait: %s", e)
+            time.sleep(CHAT_SWITCH_POLL)
 
     def _prepend_reply_context(self, msg: dict, text: str) -> str:
         """When the user replies to a specific message, tell the agent which one.
@@ -1338,51 +1531,76 @@ class AttachBridge:
     def _maybe_ack_queued(self, upd: dict) -> None:
         """Acknowledge a message that arrived while work was already in progress.
 
-        The notice text is ENGLISH even when the conversation is in another language: the bridge
-        itself writes this, not the agent, and the bridge is a tool for anyone (it gets installed
-        for other people). The agent's own replies of course follow the conversation's language —
-        this is the one place the tool itself speaks.
+        The bridge writes this operational notice in cfg.language, independently of STT
+        and of the model's own responses. The default preserves existing English behavior.
         """
-        if not self._turn_active.is_set():
-            log.debug("ACK not sent: no turn in progress")
+        if not self._busy_for_notice():
+            log.debug("ACK not sent: no recent evidence of work in progress")
             return
         msg = upd.get("message") or upd.get("edited_message") or {}
         if msg.get("from", {}).get("id") not in self._allowed:
             return
+        from .mentions import accepts_message
+        if not accepts_message(self.cfg, msg):
+            return
         chat_id = (msg.get("chat") or {}).get("id")
         if chat_id is None:
             return
-        ted = time.monotonic()
+        if not self._interim_allowed(chat_id):
+            return
+        now = time.monotonic()
         # MIND the default: `time.monotonic()` counts from SYSTEM start, so on a long-running
         # macOS it is a large number, but on a freshly booted Linux (container, server restart)
         # nearly zero. With a 0.0 default no ACK would be sent for the first 30 seconds there.
         # So None = "never yet", not zero.
-        posledni = getattr(self, "_last_queue_ack", None)
-        if posledni is not None and ted - posledni < QUEUE_ACK_COOLDOWN:
+        last_ack = getattr(self, "_last_queue_ack", None)
+        if last_ack is not None and now - last_ack < QUEUE_ACK_COOLDOWN:
             return
-        self._last_queue_ack = ted
+        self._last_queue_ack = now
         try:
-            self.tg.send_message(chat_id, "⚡ Got your message. I'll get to it as soon as "
-                                          "I finish what I'm on.")
+            self.tg.send_message(chat_id, busy_text(self.cfg))
             # Must log: without a record you can't tell after an incident whether the ACK went
             # out. It was once impossible to decide whether the feature even worked.
             log.info("receipt ACK sent (another turn is running)")
         except Exception as e:
             log.warning("could not send the receipt ACK: %s", e)
 
+    def _busy_for_notice(self) -> bool:
+        """Display-only confidence: never close a turn or release its destination on silence.
+
+        Without an observed Claude Stop hook, 90 seconds of silence is ambiguous. Suppress
+        busy/typing then, but retain the long delivery window and cross-chat ownership lock.
+        New transcript activity restores the indicator; an actual hook confirms the lifecycle.
+        """
+        if not self._turn_active.is_set():
+            return False
+        if getattr(self, '_claude_hook_ready', True):
+            return True
+        return time.monotonic() - max(self._last_activity, self._turn_started) < IDLE_DONE
+
     def _begin_turn(self) -> None:
         # Light "typing…" from the actual injection point.
         self._consume_turn_end()                 # drop any stale end-marker from a prior turn
+        path = getattr(self, "_transcript", None)
+        try:
+            size = path.stat().st_size if path is not None else 0
+        except OSError:
+            size = 0
+        # Use the actual EOF, not the tailer's cursor: unread prompts can still be history.
+        self._turn_input_boundary = (path, size, time.time())
         now = time.monotonic()
         self._turn_active.set()
         self._turn_from_tg = True
         self._last_activity = now
         self._turn_started = now
         self._turn_started_wall = time.time()   # records are stamped with wall-clock time
-        self._typing_count = 1
+        self._typing_count = 0
         self._max_gap = 0.0
         self._last_typing = now
         self._turn_text_sent = False             # gate TUI bubbles until intro text lands
+        self._group_reply = None
+        self._group_files = ()
+        self._group_end_confirmed = False
         self._turn_is_reaction = False           # set by the reaction branch right after this
         # Where the transcript stood when this turn began. The backstop scans only from here:
         # anything before it belongs to an earlier turn and must never be re-sent as this turn's
@@ -1405,7 +1623,9 @@ class AttachBridge:
                 self._tui_seen = set()
         else:
             self._tui_seen = set()
-        self.tg.send_chat_action(self._owner_chat, "typing")   # instant, don't wait for the loop
+        if self._interim_allowed(self._owner_chat):
+            self.tg.send_chat_action(self._owner_chat, "typing")   # instant, don't wait for the loop
+            self._typing_count = 1
         log.info("TURN START t=%.2f", time.time())
 
     def _inject(self, text: str) -> bool:
@@ -1432,7 +1652,7 @@ class AttachBridge:
                 last_error = e
                 if "refusing to inject" in str(e):
                     # The pane isn't running the expected agent — retrying won't help, only delay.
-                    log.error("inject failed: %s", e)
+                    log.error("inject failed: error=%s %s", type(e).__name__, message_metadata(text))
                     self._turn_active.clear()
                     self._notify_unsafe_pane(str(e))
                     return False
@@ -1440,7 +1660,9 @@ class AttachBridge:
                 last_error = e
             if attempt < INJECT_ATTEMPTS:
                 self._stop.wait(INJECT_RETRY_WAIT)
-        log.error("inject failed after %d attempts: %s", INJECT_ATTEMPTS, last_error)
+        # TimeoutExpired/CalledProcessError can include the entire send-keys argv (the message).
+        log.error("inject failed after %d attempts: error=%s %s", INJECT_ATTEMPTS,
+                  type(last_error).__name__, message_metadata(text))
         self._turn_active.clear()
         self._notify_inject_failed(text, str(last_error))
         return False
@@ -1463,9 +1685,10 @@ class AttachBridge:
             # Log it: without this the daily report sees "N injects failed" but cannot tell
             # whether the user was ever told. That is the exact blind spot delivery logging
             # was added to close (2026-08-04).
-            log.info("inject failure reported to the owner %r", preview[:40])
+            log.info("inject failure reported to the owner %s", message_metadata(text))
         except Exception as e:
-            log.warning("inject-failure notification failed: %s", e)
+            log.warning("inject-failure notification failed: error=%s %s",
+                        type(e).__name__, message_metadata(text))
 
     def _notify_unsafe_pane(self, reason: str) -> None:
         if not self._owner_chat:
@@ -1482,7 +1705,7 @@ class AttachBridge:
                 "Restart the agent in that tmux pane, then resend the message.",
             )
         except Exception as e:
-            log.warning("unsafe-pane owner notification failed: %s", e)
+            log.warning("unsafe-pane owner notification failed: error=%s", type(e).__name__)
 
     def _handle_command(self, text: str, chat_id: int, message_id: int | None = None) -> bool:
         """Answer a bridge-level slash command. Returns True if handled (don't forward to agent)."""
@@ -1574,7 +1797,8 @@ class AttachBridge:
             segments = tts.synthesize_long(spoken, api_key=key, voice_id=self.cfg.tts_voice_id,
                                            model_id=self.cfg.tts_model_id)
         except Exception as e:
-            log.warning("voice reply TTS failed: %s", e)
+            log.warning("voice reply TTS failed: error=%s %s", type(e).__name__,
+                        message_metadata(text, kind="voice"))
             return False
         tmpdir = tempfile.mkdtemp(prefix="a2t_voice_")
         try:
@@ -1588,8 +1812,7 @@ class AttachBridge:
                     lst.write(f"file '{part}'\n")
             # OGG/OPUS is what Telegram wants for a real voice bubble; other formats become a
             # plain audio attachment. The pieces are glued with the concat demuxer and 1.5 s of
-            # silence is padded at the end: Petr (2026-09-05) heard the last words of two notes
-            # clipped, and a silent tail costs nothing. No shell.
+            # silence is padded at the end to protect the last words from clipping. No shell.
             # 48 kHz mono is what Telegram voice notes use natively; 0.7 s of lead-in and 1.5 s
             # of tail silence protect the first and last words from client-side clipping; loudnorm
             # (EBU R128) keeps the level even across a long note (2026-09-05: whispering half).
@@ -1603,10 +1826,11 @@ class AttachBridge:
                 log.warning("voice reply ffmpeg conversion failed (rc=%s)", r.returncode)
                 return False
             self.tg.send_voice(self._owner_chat, ogg_path, duration=_ogg_duration(ogg_path))
-            log.info("FWD (voice) %r", text[:30])
+            log.info("FWD (voice) %s", message_metadata(text, kind="voice", attachments=1))
             return True
         except Exception as e:
-            log.warning("voice reply send failed: %s", e)
+            log.warning("voice reply send failed: error=%s %s", type(e).__name__,
+                        message_metadata(text, kind="voice", attachments=1))
             return False
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
@@ -1667,7 +1891,8 @@ class AttachBridge:
         cause of mid-turn typing gaps. It stops the instant the turn ends (turn_active cleared), so
         no action fires after the final message and typing stops with it (bar Telegram's ~5s decay)."""
         while not self._stop.is_set():
-            if self._turn_active.is_set() and self._turn_from_tg and self._owner_chat is not None:
+            if (self._busy_for_notice() and self._turn_from_tg and self._owner_chat is not None
+                    and self._interim_allowed(self._owner_chat)):
                 now = time.monotonic()
                 gap = now - self._last_typing
                 if gap > self._max_gap:
@@ -1681,7 +1906,8 @@ class AttachBridge:
         """Codex only: scrape the tmux pane for live tool/web-search lines → status bubbles, so
         Codex (whose rollout logs tools only at completion) shows them live like Claude Code."""
         while not self._stop.is_set():
-            if self._turn_active.is_set() and self._turn_from_tg and self._owner_chat is not None:
+            if (self._turn_active.is_set() and self._turn_from_tg and self._owner_chat is not None
+                    and self._interim_allowed(self._owner_chat)):
                 # Hold bubbles until the intro text is forwarded (so the bubble doesn't jump ahead
                 # of "I'll search the web…"), then release; after a short grace show them anyway.
                 ready = self._turn_text_sent or \
@@ -1724,6 +1950,12 @@ class AttachBridge:
         last = None
         last_key = None                              # transcript with no assistant text at all
         sent = getattr(self, "_sent_keys", set())
+        group = not self._interim_allowed(self._owner_chat)
+        last_group = group
+        # A fresh reader must see texts withheld by the live reader, including Codex's
+        # duplicate-record window. Never alter the live reader's state during a tail scan.
+        reader = (readers.for_agent(self.cfg.agent) if group or getattr(self.cfg, "group_marker", "")
+                  else getattr(self, "_reader", None) or readers.for_agent(self.cfg.agent))
         for raw in tail.split(b"\n"):
             line = raw.strip()
             if not line:
@@ -1733,8 +1965,16 @@ class AttachBridge:
             except (ValueError, json.JSONDecodeError):
                 continue
             try:
-                for ev in self._reader.parse(rec):
+                for ev in reader.parse(rec):
+                    if last_group and ev.kind in ("tool", "files", "user", "turn_start"):
+                        last, last_key = None, None
                     if ev.kind == "text" and ev.text and ev.text.strip():
+                        _, target = self._route_group_marker(self._strip_marker(ev.text))
+                        last_group = not self._interim_allowed(target)
+                        if last_group:
+                            last, last_key = None, None
+                            if ev.interim or not (ev.final or self._group_end_confirmed):
+                                continue
                         if ev.key and ev.key in sent:
                             continue                 # already delivered → not this turn's answer
                         last = ev.text
@@ -1786,13 +2026,23 @@ class AttachBridge:
         return (getattr(self, "_transcript", None) is not None
                 or getattr(self, "_signal", None) is not None)
 
-    def _finish_turn(self) -> None:
+    def _finish_turn(self, *, confirmed: bool = True) -> None:
         """Drop the technical bubble and stop the typing indicator at the real end of a turn."""
         self._status_clear()
         was_active = self._turn_active.is_set()
         from_tg_at_end = self._turn_from_tg
         text_sent_at_end = self._turn_text_sent
         reaction_at_end = getattr(self, "_turn_is_reaction", False)
+        self._group_end_confirmed = confirmed
+        reply = self._group_reply
+        self._group_reply = None
+        if was_active and self._turn_from_tg and self._group_files:
+            self._pending_files = list(getattr(self, "_pending_files", []) or []) + list(self._group_files)
+        self._group_files = ()
+        if was_active and self._turn_from_tg and reply is not None:
+            text, key, final = reply
+            if final or confirmed:
+                self._send_final(text, key=key)
         # Backstop: a Telegram-originated turn must NEVER go unanswered. If nothing was forwarded
         # this turn (the [tg] marker was forgotten, the turn was a long heads-down working stretch,
         # or interim forwarding missed it), deliver the final assistant message now. The
@@ -1811,14 +2061,14 @@ class AttachBridge:
                     source = "signal"
                     answer = self._consume_signal_text()
                     out = self._strip_marker(answer) if answer else ""
-            if out and not self._turn_text_sent:
+            if (out or getattr(self, "_pending_files", None)) and not self._turn_text_sent:
                 # Send WITH the message's dedup key. Without it the backstop and the normal
                 # transcript path both queue the same text under different ids and the user
                 # gets it twice — proven from the log on 2026-08-02 (ids 433fa145 / 52df94c3,
                 # same text, same second). The key makes the queue recognise the duplicate.
                 self._send_final(out, key=getattr(self, "_last_backstop_key", "") or None)
-                log.info("TURN END backstop → forwarded final answer from %s %r",
-                         source, out[:30])
+                log.info("TURN END backstop → forwarded final answer from %s %s",
+                         source, message_metadata(out))
             elif not self._turn_text_sent:
                 dur = time.monotonic() - self._turn_started
                 log.error("TURN END backstop: Telegram turn ended without an answer; "
@@ -1841,6 +2091,7 @@ class AttachBridge:
             # lost reply would look exactly the same in the daily traffic analysis.
             log.info("TURN END reaction turn without a reply (backstop deliberately skipped)")
         self._turn_active.clear()
+        self._group_end_confirmed = False
         self._pending_turn_end = False
         self._consume_turn_end()
         if was_active:
@@ -1853,10 +2104,66 @@ class AttachBridge:
                      self._typing_count, self._max_gap, from_tg_at_end, text_sent_at_end,
                      reaction_at_end)
 
-    def _end_turn(self) -> None:
+    def _end_turn(self, *, confirmed: bool = True, from_hook: bool = False) -> None:
         # Claude Stop-hook path: catch anything written just before the hook fired, then finish.
+        boundary = getattr(self, "_turn_input_boundary", None)
         self._drain_transcript()
-        self._finish_turn()
+        has_marker = self._turn_end is not None and self._turn_end.exists()
+        if (boundary is not getattr(self, "_turn_input_boundary", None)
+                or (from_hook and not has_marker)
+                or (has_marker and not self._hook_ends_current_turn())):
+            log.info("turn end ignored: it does not belong to the current Telegram input")
+            self._consume_turn_end()
+            return
+        if confirmed:
+            self._finish_turn()
+        else:
+            self._finish_turn(confirmed=False)
+
+    def _prompt_belongs_to_turn(self, path: Path, offset: int, rec: dict) -> bool:
+        """A turn may end only after its own Telegram input reached the transcript."""
+        boundary = getattr(self, "_turn_input_boundary", None)
+        if not self._turn_active.is_set() or boundary is None:
+            return True  # no injected turn to protect (e.g. startup/background cleanup)
+        old_path, size, delivered_after = boundary
+        text = self._reader.user_text(rec)
+        origins = getattr(self, "_origins", (self.cfg.origin_prefix.strip(), "Telegram:", "[TG]"))
+        if not text or not text.lstrip().startswith(tuple(p for p in origins if p)):
+            return False
+        stamp = _record_wall_time(rec)
+        if stamp is not None:
+            # Reject old prompts flushed late; retain identity across rotation/truncation.
+            return stamp >= delivered_after
+        # Without timestamps, offsets only have meaning within the original file.
+        return old_path is not None and path.resolve() == old_path.resolve() and offset >= size
+
+    def _hook_ends_current_turn(self) -> bool:
+        if not self._turn_active.is_set() or getattr(self, "_turn_input_boundary", None) is None:
+            return True
+        try:
+            content = self._turn_end.read_text("utf-8")
+            try:
+                marker = json.loads(content)
+            except ValueError:
+                marker = None
+            if isinstance(marker, dict):
+                path = Path(marker["transcript_path"])
+                offset = marker["user_offset"]
+                if not isinstance(offset, int) or offset < 0:
+                    return False
+                with path.open("rb") as stream:
+                    stream.seek(offset)
+                    rec = json.loads(stream.readline())
+                if not isinstance(rec, dict) or rec.get("uuid") != marker.get("user_uuid"):
+                    return False
+                return self._prompt_belongs_to_turn(path, offset, rec)
+            # Older/custom hooks only write a timestamp. Check the last real prompt rather
+            # than treating the marker's arrival time as evidence of which turn it ended.
+            path = self._transcript
+            prompt = readers.latest_user(path, self._reader) if path is not None else None
+            return prompt is not None and self._prompt_belongs_to_turn(path, *prompt)
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
 
 
     def _outbound_loop(self) -> None:
@@ -1872,23 +2179,30 @@ class AttachBridge:
                 #     if turn_active is unset (e.g. a restart mid-turn that would orphan a bubble).
                 #   * Fallback: force-end if the transcript went quiet too long (hook missing).
                 if self._pending_turn_end:
-                    zacatek = getattr(self, "_turn_begun_at", 0.0)
-                    if zacatek and time.monotonic() - zacatek < SUSPICIOUS_TURN_SECONDS:
+                    started = getattr(self, "_turn_begun_at", 0.0)
+                    if started and time.monotonic() - started < SUSPICIOUS_TURN_SECONDS:
                         log.warning("turn ending after %.1fs — suspiciously fast, a stale "
                                     "end-of-turn signal is the usual cause",
-                                    time.monotonic() - zacatek)
+                                    time.monotonic() - started)
                     self._finish_turn()
                 elif self._turn_end is not None and self._turn_end.exists():
-                    self._end_turn()
+                    self._claude_hook_ready = True
+                    self._end_turn(from_hook=True)
                 elif self._turn_active.is_set() and time.monotonic() - self._last_activity > self._idle_limit():
                     # This branch used to just close the turn: the backstop didn't run, so the
                     # reply wasn't sent and not even a log line was left. It was one of three ways
                     # messages vanished without a trace (audit finding C). Turn end now goes
                     # through one shared path regardless of what triggered it; the warning
                     # distinguishes "ended in silence" from "the hook reported it".
-                    log.warning("konec turnu podle ticha (%.0f s bez aktivity), hook se neozval",
+                    log.warning("turn ended after inactivity (%.0f s without activity); no hook signal",
                                 self._idle_limit())
-                    self._end_turn()
+                    if self.cfg.agent == 'claude-code':
+                        self._claude_hook_ready = False
+                    if self._interim_allowed(getattr(self, "_owner_chat", None)):
+                        self._end_turn()
+                    else:
+                        self._end_turn(confirmed=False)
+                self._expire_background_status()
                 # Live retry: messages that failed to deliver are retried while running too.
                 # Replay only at startup meant, for a long-running service, waiting forever.
                 if time.monotonic() - getattr(self, "_last_inbound_retry", 0.0) > INBOUND_RETRY_INTERVAL:
@@ -1915,18 +2229,89 @@ class AttachBridge:
         except OSError:
             pass
 
+    # ---- background progress (opt-in, Claude Code) ------------------------------------
+    def _background_enabled(self) -> bool:
+        cfg = getattr(self, "cfg", None)
+        return (getattr(cfg, "background_progress", False) is True
+                and getattr(cfg, "agent", "") == "claude-code")
+
+    def _arm_background(self) -> None:
+        """Remember where the transcript ends NOW. Records up to here are history (a startup
+        rewind or a freshly adopted transcript replays them) and never produce a bubble."""
+        t = getattr(self, "_transcript", None)
+        try:
+            size = t.stat().st_size if t is not None else 0
+        except OSError:
+            size = 0
+        self._bg_arm = (t, size)
+
+    def _record_is_live(self, offset: int, rec: dict) -> bool:
+        """Is this record live work worth a background bubble? Appended after the bridge armed
+        (not a replay) AND stamped recently (not an old record in a re-read file)."""
+        if not self._background_enabled() or self._bg_arm is None:
+            return False
+        path, size = self._bg_arm
+        if path != getattr(self, "_transcript", None) or offset < size:
+            return False
+        ts = _record_wall_time(rec)
+        return ts is not None and abs(time.time() - ts) <= BACKGROUND_LIVE_WINDOW
+
+    def _expire_background_status(self) -> None:
+        """Safety net for a background bubble whose turn end was never signalled."""
+        if not self._bg_status or self._turn_active.is_set():
+            return
+        limit = float(getattr(self.cfg, "background_stale_after", 300.0) or 300.0)
+        if time.monotonic() - self._bg_status_last > limit:
+            log.info("background status bubble silent for %.0f s → removed", limit)
+            self._status_clear()
+
+    def _start_background(self) -> None:
+        """Remove an orphaned sub-agent progress message and, if enabled, start the watcher."""
+        watcher = SubagentWatcher(
+            self.tg, self._owner_chat,
+            transcript=lambda: self._transcript,
+            state_path=self._bg_state_path,
+            language=getattr(self.cfg, "language", "en"),
+            edit_interval=getattr(self.cfg, "background_edit_interval", 10.0),
+            stale_after=getattr(self.cfg, "background_stale_after", 300.0))
+        watcher.cleanup_orphan()             # even when disabled: a leftover from an earlier run
+        if not self._background_enabled():
+            return
+        self._bg_watcher = watcher
+        threading.Thread(target=self._background_loop, daemon=True).start()
+        log.info("background progress on (sub-agents + non-Telegram turns)")
+
+    def _background_loop(self) -> None:
+        """Own thread: a flood-control wait on an edit must never stall reply forwarding."""
+        while not self._stop.is_set():
+            try:
+                if self._interim_allowed(self._bg_watcher.chat_id):
+                    self._bg_watcher.tick()
+            except Exception as e:
+                log.error("background progress error: %s", e)
+            self._stop.wait(BACKGROUND_TICK)
+
     # ---- live tool-call status bubble (shown during the turn, deleted at the end) ------
-    def _status_push(self, line: str) -> None:
+    def _status_push(self, line: str, *, background: bool = False) -> None:
+        if not self._interim_allowed(self._owner_chat):
+            return
         # Single line, emoji at the start, rendered in italics. One bubble is edited in place
         # across a run of consecutive tool calls; it's deleted when the next progress message
         # arrives (then re-created below it) and at turn end — so it always trails at the bottom.
+        if background:
+            # A turn not started from Telegram (background-task notification, terminal). Only
+            # live records get here (see _record_is_live), and such a bubble has two ways out:
+            # the Stop-hook turn end, or _expire_background_status after a silence.
+            self._bg_status = True
+            self._bg_status_last = time.monotonic()
         if self._owner_chat is None or not line or line == self._status["shown"]:
             return
         # No live turn → no bubble. The bubble is technical progress and is deleted at turn end;
         # one created outside a turn has nothing to delete it and hangs in the chat until the NEXT
         # turn happens to finish. Seen in practice: "Editing MEMORY.md" stuck for eight
         # minutes after a bridge restart drained the transcript with no turn running (2026-08-02).
-        if not self._turn_active.is_set():
+        # The background path is the one exception, and it is guarded against exactly that replay.
+        if not self._turn_active.is_set() and not background:
             return
         body = f"<i>{html.escape(line)}</i>"
         if self._status["mid"] is None:
@@ -1947,6 +2332,7 @@ class AttachBridge:
                 log.warning("status bubble cleanup failed: %s", e)
         self._status = {"mid": None, "shown": ""}
         self._seen_tools.clear()
+        self._bg_status = False
         self._persist_status(None)
 
     def _persist_status(self, mid: int | None) -> None:
@@ -1979,7 +2365,15 @@ class AttachBridge:
         answer = self._consume_signal_text()
         if not answer:
             return
+        _, target = self._route_group_marker(answer)
+        if (not self._interim_allowed(target)
+                and not (self._turn_active.is_set() and self._turn_from_tg)):
+            log.info("signal ignored outside a Telegram group turn chat=%s", self._owner_chat)
+            return
         if answer and self._owner_chat is not None:
+            self._group_reply = None
+            self._pending_files = list(getattr(self, "_pending_files", []) or []) + list(self._group_files)
+            self._group_files = ()
             self._status_clear()                         # final message → drop the technical bubble
             self._send_final(answer)                     # reliable: queue + retry on send failure
             self._turn_active.clear()
@@ -1999,17 +2393,37 @@ class AttachBridge:
         nl = chunk.rfind(b"\n")
         if nl == -1:
             return
+        off = self._tpos
         self._tpos += nl + 1
-        for raw in chunk[:nl].split(b"\n"):
-            line = raw.decode("utf-8", "ignore").strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            for ev in self._reader.parse(rec):
-                self._handle_event(ev)
+        try:
+            for raw in chunk[:nl].split(b"\n"):
+                rec_off = off
+                off += len(raw) + 1
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                self._rec_live = self._record_is_live(rec_off, rec)
+                # Prompt identity is independent of reader delivery dedup: the user can
+                # legitimately repeat the same question in a later turn.
+                if self._reader.user_text(rec):
+                    self._transcript_prompt = (self._transcript, rec_off, rec)
+                for ev in self._reader.parse(rec):
+                    if ev.kind == "turn_start":
+                        self._transcript_turn_id = ev.key
+                    elif ev.kind == "turn_end" and getattr(self, "_turn_input_boundary", None) is not None:
+                        prompt = getattr(self, "_transcript_prompt", None)
+                        current_id = getattr(self, "_transcript_turn_id", "")
+                        if (prompt is None or not self._prompt_belongs_to_turn(*prompt)
+                                or (ev.key and current_id and ev.key != current_id)):
+                            log.info("transcript turn end ignored: it belongs to another input or turn id")
+                            continue
+                    self._handle_event(ev)
+        finally:
+            self._rec_live = False
         # Any new transcript content during a Telegram turn = the agent is still working; refresh
         # activity so the idle fallback doesn't fire prematurely.
         if self._turn_from_tg:
@@ -2058,7 +2472,8 @@ class AttachBridge:
         for raw in paths:
             resolved, reason = self._safe_outbox_path(raw)
             if resolved is None:
-                log.warning("refusing to send %r: %s", raw, reason)
+                log.warning("refusing to send %s: %s",
+                            message_metadata(raw, kind="file", attachments=1), reason)
                 self._send_final(f"⚠️ Couldn't send {Path(raw).name}: {reason}", turn_text=False)
                 continue
             try:
@@ -2067,35 +2482,38 @@ class AttachBridge:
                 log.warning("file send failed (%s): %s", resolved.name, e)
                 self._send_final(f"⚠️ Couldn't send {resolved.name}: {e}", turn_text=False)
 
-    def _send_one_file(self, raw: str) -> None:
+    def _send_one_file(self, raw: str, chat: "int | None" = None) -> None:
         """Send one attachment from the durable outbox.
 
         Distinguishes two kinds of failure because they are handled oppositely:
         a path outside the allowed folders is a PERMANENT rejection — reported and treated as
         done, else it would clog the queue forever. A send error is TRANSIENT and is let out,
-        aby ji outbox zkusil znovu.
+        so the outbox can retry it.
         """
+        if chat is None:
+            chat = self._owner_chat
         resolved, reason = self._safe_outbox_path(raw)
         if resolved is None:
-            self._ohlas_trvale_odmitnuti(Path(raw).name, reason)
+            self._report_permanent_refusal(Path(raw).name, reason, chat)
             return
         try:
-            self.tg.send_file(self._owner_chat, resolved)
+            self.tg.send_file(chat, resolved)
         except OSError as e:
             # The file vanished or can't be read — retrying won't fix it.
-            self._ohlas_trvale_odmitnuti(resolved.name, str(e))
+            self._report_permanent_refusal(resolved.name, str(e), chat)
         # Other errors (including TelegramError) are let out as transient. Classifying them
         # binarily proved a trap: an unclear error would either be dropped (message loss) or
         # retried forever (a clogged FIFO queue blocking every later reply — finding F2).
         # Instead of guessing, it is retried a BOUNDED number of times and then given up; the
         # outbox keeps the counter.
 
-    def _report_permanent_refusal(self, name: str, reason: str) -> None:
+    def _report_permanent_refusal(self, name: str, reason: str,
+                                  chat: "int | None" = None) -> None:
         """Report an attachment not worth retrying and treat it as done. A silent drop would be
         worse than a visible error — and a clogged queue worse still."""
         log.warning("refusing to send attachment %s: %s", name, reason)
         try:
-            self.tg.send_message(self._owner_chat, f"⚠️ Couldn't send {name}: {reason}")
+            self.tg.send_message(chat if chat is not None else self._owner_chat, f"⚠️ Couldn't send {name}: {reason}")
         except Exception as e:
             log.warning("could not report the rejected attachment: %s", e)
 
@@ -2166,6 +2584,14 @@ class AttachBridge:
             return
         if self._owner_chat is None:
             return
+        if ev.kind in ("tool", "files", "text"):
+            self._group_reply = None  # a later tool invalidates a narration-only candidate
+        if ev.kind == "tool" and not self._turn_from_tg and self._rec_live:
+            # Live tool call of a turn NOT started from Telegram (opt-in background progress).
+            if ev.key and ev.key not in self._seen_tools:
+                self._seen_tools.add(ev.key)
+                self._status_push(ev.text, background=True)
+            return
         if not self._turn_from_tg:
             # A text that carries the routing marker is addressed to Telegram no matter what the
             # turn bookkeeping says: the flag is reconstructed from transcript records and has
@@ -2175,11 +2601,22 @@ class AttachBridge:
                 log.info("text carries %s outside a Telegram turn → forwarded anyway", self._marker)
             else:
                 if ev.kind == "text" and ev.text.strip() and ev.key not in self._sent_keys:
-                    log.info("text NOT forwarded (turn not from Telegram) %r", ev.text[:40])
+                    log.info("text NOT forwarded (turn not from Telegram) id=%s %s",
+                             ev.key, message_metadata(ev.text))
                 return
         if ev.kind == "text":
             out = self._strip_marker(ev.text)
             if out and ev.key not in self._sent_keys:
+                _, target = self._route_group_marker(out)
+                if not self._interim_allowed(target):
+                    if self._turn_active.is_set() and self._turn_from_tg:
+                        if (target == self._owner_chat and self.cfg.file_marker
+                                and self.cfg.file_marker.lower() in out.lower()):
+                            out, files = self._extract_files(out)
+                            self._group_files = tuple(dict.fromkeys(self._group_files + tuple(files)))
+                        if not ev.interim:
+                            self._group_reply = (out, ev.key, ev.final)
+                    return
                 # A new progress message → delete the current technical bubble so the next tool
                 # calls re-create it BELOW this message (the bubble always trails at the bottom).
                 self._status_clear()
@@ -2194,7 +2631,11 @@ class AttachBridge:
             if ev.key in self._seen_tools:
                 return                            # already handled (transcript re-read on resume)
             self._seen_tools.add(ev.key)
-            self._send_files(list(ev.files))
+            if not self._interim_allowed(self._owner_chat):
+                if self._turn_active.is_set() and self._turn_from_tg:
+                    self._group_files = tuple(dict.fromkeys(self._group_files + tuple(ev.files)))
+            else:
+                self._send_files(list(ev.files))
         elif ev.kind == "tool":
             if self.cfg.agent == "codex":
                 return                            # Codex tools come live from the TUI scraper
@@ -2247,6 +2688,14 @@ class AttachBridge:
             return stt.transcribe(audio, api_key=self.cfg.elevenlabs_api_key,
                                   language=getattr(self.cfg, "elevenlabs_language", "") or None,
                                   filename=Path(fp).name or "voice.ogg")
+        except stt.EmptyTranscript:
+            # Silent or accidentally sent note: the user's side, not a bridge fault.
+            log.warning("voice note had no speech")
+            self._send_final(
+                "🎤 I couldn't hear any speech in that voice note. Please record it again.",
+                turn_text=False,
+            )
+            return None
         except Exception as e:
             log.error("transcription failed: %s", e)
             # This is an inbound voice-note failure, not agent output for the current turn.

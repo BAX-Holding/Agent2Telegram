@@ -15,6 +15,8 @@ import sys
 from .config import ConfigError
 from .session import SessionError
 
+_DEFAULT_GROUP = object()  # --to-group without an explicit id
+
 
 def _setup_logging(verbose: bool) -> None:
     logging.basicConfig(
@@ -25,6 +27,8 @@ def _setup_logging(verbose: bool) -> None:
         # Anything parsing this log must allow for the optional date prefix.
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    from .redaction import install_log_redaction
+    install_log_redaction()
 
 
 def _cmd_run(args) -> int:
@@ -50,6 +54,9 @@ def _cmd_run(args) -> int:
         except Exception:
             pass
     if cfg.mode == "attach":
+        if cfg.agent == "claude-code":
+            from .claude_hooks import register
+            register(cfg)
         from .attach import AttachBridge
         AttachBridge(cfg).run()
     else:
@@ -59,7 +66,7 @@ def _cmd_run(args) -> int:
 
 
 def _cmd_notify(args) -> int:
-    """Push a message to the configured owner via the bot — for PROACTIVE notifications from
+    """Push a message to the configured owner or an allowed group via the bot — for notifications from
     cron jobs, background tasks or scripts (e.g. "build finished ✅"). This is the supported way
     for the agent to reach you unprompted: the bridge only forwards replies during a Telegram-
     originated turn, so a background job can't deliver through the normal chat flow — it calls
@@ -73,22 +80,36 @@ def _cmd_notify(args) -> int:
     except ConfigError as e:
         print(f"✗ {e}", file=sys.stderr)
         return 2
+    group = getattr(args, "to_group", None)
+    if group is not None:
+        groups = cfg.allowed_group_ids
+        if group is _DEFAULT_GROUP:
+            if len(groups) != 1:
+                print("✗ --to-group requires GROUP_ID unless exactly one group is allowed", file=sys.stderr)
+                return 2
+            group = groups[0]
+        if group not in groups:
+            print(f"✗ group {group} is not in allowed_group_ids", file=sys.stderr)
+            return 2
+        target = group
+    elif cfg.allowed_user_ids:
+        target = cfg.allowed_user_ids[0]
+    else:
+        print("✗ no owner to notify (allowed_user_ids is empty)", file=sys.stderr)
+        return 2
     files = list(getattr(args, "file", None) or [])
     text = args.message if args.message is not None else ("" if files else sys.stdin.read())
     text = (text or "").strip()
     if not text and not files:
         print("✗ nothing to send (pass a message, pipe it on stdin, or use --file)", file=sys.stderr)
         return 2
-    if not cfg.allowed_user_ids:
-        print("✗ no owner to notify (allowed_user_ids is empty)", file=sys.stderr)
-        return 2
     from .telegram import TelegramClient, TelegramError
     from pathlib import Path
     client = TelegramClient(cfg.token)
-    owner = cfg.allowed_user_ids[0]
+    logging.getLogger("agent2telegram.notify").info("notify target chat=%s", target)
     try:
         if text:
-            client.send_message(owner, text)
+            client.send_message(target, text)
             print("✓ sent")
     except TelegramError as e:
         print(f"✗ send failed: {e}", file=sys.stderr)
@@ -113,7 +134,7 @@ def _cmd_notify(args) -> int:
             rc = 1
             continue
         try:
-            client.send_file(owner, path)
+            client.send_file(target, path)
             print(f"✓ sent {path.name}")
         except TelegramError as e:
             print(f"✗ {path.name}: {e}", file=sys.stderr)
@@ -121,9 +142,12 @@ def _cmd_notify(args) -> int:
     return rc
 
 
-def _cmd_doctor(_args) -> int:
+def _cmd_doctor(args) -> int:
+    import os
     from .config import load, ConfigError
     from . import adapters
+    if getattr(args, 'config', None):
+        os.environ['AGENT2TELEGRAM_CONFIG'] = args.config
     try:
         cfg = load()
     except ConfigError as e:
@@ -138,6 +162,15 @@ def _cmd_doctor(_args) -> int:
     print(f"agent '{cfg.agent}': {'✓ binary found' if ok else '✗ binary NOT found on PATH'}")
     if not cfg.allowed_user_ids:
         print("⚠️  allowed_user_ids is empty — the bot will refuse everyone.")
+        ok = False
+    if cfg.mode == 'attach' and cfg.agent == 'claude-code':
+        from .claude_hooks import check, repair_command
+        hooked, detail = check(cfg)
+        print(f"Claude Stop hook: {'✓' if hooked else '✗'} {detail}")
+        if not hooked:
+            print(f'Repair: {repair_command()}')
+            print('Then resume the same Claude session to load the hook.')
+            ok = False
     try:
         from .telegram import TelegramClient
         me = TelegramClient(cfg.token).get_me()
@@ -149,6 +182,7 @@ def _cmd_doctor(_args) -> int:
 
 
 def _cmd_uninstall(args) -> int:
+    import importlib.util
     import json
     import os
     import shutil
@@ -157,7 +191,7 @@ def _cmd_uninstall(args) -> int:
     from pathlib import Path
     from .config import DEFAULT_PATH
 
-    print("This stops any running Agent2Telegram bridge and removes its config + state.")
+    print("This stops this user's Agent2Telegram bridges and removes their default config + state.")
     if not args.yes:
         try:
             if input("Continue? (y/N): ").strip().lower() not in ("y", "yes"):
@@ -167,24 +201,50 @@ def _cmd_uninstall(args) -> int:
             print("Aborted — no terminal; rerun with --yes.")
             return 0
 
-    # 1) Stop running bridges (never this process — it's `uninstall`, not `run`).
+    # Inspect processes before any destructive step, then disable the default supervisor.
+    # Never kill tmux sessions: they may contain the user's agent, not a bridge.
+    # Custom supervisors must be disabled by their owner before uninstalling.
+    from .updater import _running_bridges, _wait_gone
+    try:
+        bridges = _running_bridges()
+    except RuntimeError as exc:
+        print(str(exc))
+        return 1
+    home = Path.home()
+    service = home / '.config/systemd/user/agent2telegram.service'
+    plist = home / 'Library/LaunchAgents/com.agent2telegram.bridge.plist'
+    if service.is_file():
+        if not shutil.which('systemctl'):
+            print('Cannot disable the user service without systemctl; files preserved.')
+            return 1
+        result = subprocess.run(['systemctl', '--user', 'disable', '--now', 'agent2telegram'], capture_output=True)
+        if result.returncode:
+            print('Could not disable the user service; files preserved.')
+            return 1
+        service.unlink()
+    if plist.is_file() and sys.platform == 'darwin':
+        result = subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}', str(plist)], capture_output=True)
+        if result.returncode:
+            print('Could not unload the user service; files preserved.')
+            return 1
+        plist.unlink()
+
+    # Stop running bridges (never this process — it's `uninstall`, not `run`).
     killed = 0
-    if shutil.which("pgrep"):
+    for pid, _ in bridges:
         try:
-            out = subprocess.run(["pgrep", "-f", "agent2telegram run"],
-                                 capture_output=True, text=True, timeout=10)
-            for pid in out.stdout.split():
-                try:
-                    os.kill(int(pid), signal.SIGTERM)
-                    killed += 1
-                except (OSError, ValueError):
-                    pass
-        except (OSError, subprocess.SubprocessError):
+            os.kill(int(pid), signal.SIGTERM)
+            if not _wait_gone(pid):
+                print('Bridge did not stop; files preserved. Stop its supervisor and retry.')
+                return 1
+            killed += 1
+        except (OSError, ValueError):
             pass
     print(f"  stopped {killed} running bridge(s)" if killed else "  no running bridge found")
 
     # 2) Unregister the Claude Code Stop hook, if the wizard added one.
-    settings = Path.home() / ".claude" / "settings.json"
+    from .claude_hooks import settings_path
+    settings = settings_path()
     try:
         data = json.loads(settings.read_text("utf-8"))
         stops = data.get("hooks", {}).get("Stop", [])
@@ -196,32 +256,48 @@ def _cmd_uninstall(args) -> int:
     except (OSError, json.JSONDecodeError, KeyError, TypeError):
         pass
 
-    # 3) Kill the tmux session that hosts the bridge (the installer/launcher uses 'a2t-bridge').
-    if shutil.which("tmux"):
-        subprocess.run(["tmux", "kill-session", "-t", "a2t-bridge"], capture_output=True)
+    for directory in {home / '.local/bin', *(Path(p) for p in os.environ.get('PATH', '').split(os.pathsep) if p)}:
+        launcher = directory / 'agent2telegram'
+        if home not in launcher.parents or not launcher.is_file() or launcher.is_symlink():
+            continue
+        try:
+            text = launcher.read_text()
+            if text.startswith('#!/bin/sh\n') and '-m agent2telegram "$@"' in text:
+                launcher.unlink()
+        except (OSError, UnicodeError):
+            pass
 
     # 4) Remove everything the installer created: config (token+ledger), state, the source clone
     #    and the launcher. All imports are already done, so deleting the clone we run from is safe.
-    home = Path.home()
     targets = [DEFAULT_PATH.parent, home / ".local" / "state" / "agent2telegram",
                home / ".agent2telegram-src", home / "start-a2t-bridge.sh"]
     for d in targets:
         try:
-            if d.is_dir():
-                shutil.rmtree(d, ignore_errors=True); print(f"  removed {d}")
+            if d.is_symlink():
+                d.unlink(); print(f"  removed link {d}")
+            elif d.is_dir():
+                shutil.rmtree(d); print(f"  removed {d}")
             elif d.exists():
                 d.unlink(); print(f"  removed {d}")
-        except OSError:
-            pass
+        except OSError as exc:
+            print(f'Could not remove {d.name}: {type(exc).__name__}')
+            return 1
 
     # 5) Remove the pip package too, if it was installed that way (no-op otherwise).
-    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "agent2telegram"],
-                   capture_output=True)
-    print("\n✓ Agent2Telegram fully removed.")
+    if importlib.util.find_spec('pip') is not None:
+        result = subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "agent2telegram"],
+                                capture_output=True, cwd=home)
+        if result.returncode:
+            result = subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y",
+                                     "--break-system-packages", "agent2telegram"], capture_output=True, cwd=home)
+            if result.returncode:
+                print('Default files removed, but pip cleanup failed. Check the package in this Python environment.')
+                return 1
+    print("\n✓ Default installation removed. Custom source/state paths and supervisors are left for their owner.")
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent2telegram", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     from . import __version__
@@ -231,18 +307,24 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("setup", help="interactive setup wizard")
     cn = sub.add_parser("connect", help="connect one agent (tmux session) to a Telegram bot")
     cn.add_argument("--name", help="name for this bridge (its config file); default: the session name")
-    sub.add_parser("update", help="pull the latest code and restart the running bridge(s)")
+    update = sub.add_parser("update", help="pull the latest code and restart the running bridge(s)")
+    update.add_argument('--no-restart', action='store_true', help='update code only; keep supervisor-managed bridges running')
     se = sub.add_parser("set-elevenlabs", help="add the ElevenLabs API key (enables voice transcription)")
     se.add_argument("--config", help="path to a specific bridge config")
     run_p = sub.add_parser("run", help="start the bridge")
     run_p.add_argument("--config", help="path to a specific config (run multiple bridges from one install)")
-    nt = sub.add_parser("notify", help="push a message to the owner (for cron/background jobs)")
+    nt = sub.add_parser("notify", help="push a message to the owner or an allowed group (for cron/background jobs)")
     nt.add_argument("message", nargs="?", help="text to send (omit to read from stdin)")
     nt.add_argument("--config", help="path to a specific bridge config")
+    nt.add_argument("--to-group", nargs="?", type=int, const=_DEFAULT_GROUP, metavar="GROUP_ID",
+                    help="send to an allowed group; omit GROUP_ID only when exactly one is configured")
     nt.add_argument("--file", action="append",
                     help="attach a file from an outbox folder (repeatable)")
     sub.add_parser("service", help="print a systemd/launchd service unit")
-    sub.add_parser("doctor", help="diagnose config and agent availability")
+    doctor = sub.add_parser("doctor", help="diagnose config and agent availability")
+    doctor.add_argument('--config', help='path to a specific bridge config')
+    hook = sub.add_parser('claude-hook', help='register the Claude Stop hook without starting a bridge')
+    hook.add_argument('--config', help='path to a specific bridge config')
     st = sub.add_parser("selftest", help="end-to-end attach test against a real agent (no bot)")
     st.add_argument("--agent", default="codex", choices=["codex", "claude-code"],
                     help="which agent to test (default: codex)")
@@ -261,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         return wizard.connect(name=getattr(args, "name", None))
     if args.command == "update":
         from . import updater
-        return updater.run()
+        return updater.run(no_restart=args.no_restart)
     if args.command == "set-elevenlabs":
         from . import wizard
         return wizard.set_elevenlabs(config=getattr(args, "config", None))
@@ -274,6 +356,10 @@ def main(argv: list[str] | None = None) -> int:
         return service.print_instructions()
     if args.command == "doctor":
         return _cmd_doctor(args)
+    if args.command == 'claude-hook':
+        from pathlib import Path
+        from .claude_hooks import register
+        return 1 if register(path=Path(args.config) if args.config else None) == 'error' else 0
     if args.command == "selftest":
         from . import selftest
         return selftest.run(args.agent, keep=args.keep)
@@ -283,15 +369,22 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
     try:
-        sys.exit(main())
+        return _main(argv)
     except KeyboardInterrupt:
-        sys.exit(130)
+        return 130
+    except EOFError:
+        print("\nSetup input ended; run setup from a terminal or provide all answers.", file=sys.stderr)
+        return 2
     except (SessionError, ConfigError) as e:
         # Missing tmux or a bad config is NOT a program crash — it is something the user has to
         # do. A traceback here only scares: a first-time installer reads "it broke" instead of
         # "install tmux". The exception's message already carries that advice, so show it on its
         # own. (From walking the install on a clean Ubuntu.)
         print(f"\n{e}\n", file=sys.stderr)
-        sys.exit(2)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

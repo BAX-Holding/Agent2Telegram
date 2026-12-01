@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import getpass
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,17 +33,12 @@ ATTACH_SUPPORTED = {"claude-code", "codex"}
 
 def _ask(prompt: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
-    try:
-        ans = input(f"{prompt}{suffix}: ").strip()
-    except EOFError:
-        ans = ""
+    ans = input(f"{prompt}{suffix}: ").strip()
     return ans or default
 
 
 def _ask_secret(prompt: str) -> str:
-    """Read a secret (token / API key) with **live masking**: the first 4 characters show, the
-    rest appear as ``*`` as you type/paste. People expect to see *something* while typing (a fully
-    blank prompt confuses them), but the full secret still never lands in scrollback/screenshots.
+    """Read a secret with one asterisk per character, including short/invalid values.
     Falls back to plain input when there's no real terminal (e.g. piped)."""
     if not sys.stdin.isatty():
         return _ask(prompt)
@@ -60,7 +57,7 @@ def _ask_secret(prompt: str) -> str:
         tty.setraw(fd)
         while True:
             ch = sys.stdin.read(1)
-            if ch in ("\r", "\n", "\x04"):          # Enter / Ctrl-D
+            if ch in ("", "\r", "\n", "\x04"):          # Enter / Ctrl-D
                 break
             if ch == "\x03":                         # Ctrl-C
                 raise KeyboardInterrupt
@@ -73,7 +70,7 @@ def _ask_secret(prompt: str) -> str:
             if ord(ch) < 32:                         # ignore other control chars
                 continue
             buf.append(ch)
-            sys.stdout.write(ch if len(buf) <= 4 else "*")
+            sys.stdout.write("*")
             sys.stdout.flush()
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -91,21 +88,31 @@ def _yes(prompt: str, default_yes: bool = False) -> bool:
 
 
 # ---------------------------------------------------------------- step 1: provider
+def _find_binary(binary):
+    found = shutil.which(binary)
+    if found:
+        return os.path.abspath(found)
+    for directory in (Path.home()/'.local/bin', Path.home()/'.npm-global/bin', Path('/opt/homebrew/bin')):
+        candidate = directory/binary
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 def _choose_provider() -> type:
     agents = [a for a in adapters.available() if a.name in ATTACH_SUPPORTED]
     print("\n── Step 1/3 · Which agent do you want to connect? ──\n")
     for i, a in enumerate(agents, 1):
-        found = a.detect()
+        found = _find_binary(a.binary)
         mark = "✓ installed" if found else "· not found on PATH"
         print(f"  {i}) {a.label:<14} {mark}")
     print()
-    # Default to the first *installed* agent.
-    default = next((str(i) for i, a in enumerate(agents, 1) if a.detect()), "1")
     while True:
-        choice = _ask("Pick a number", default)
+        choice = _ask("Pick a number (required)")
         if choice.isdigit() and 1 <= int(choice) <= len(agents):
             a = agents[int(choice) - 1]
-            if not a.detect() and not _yes(f"'{a.binary}' isn't on PATH. Use it anyway?"):
+            if not _find_binary(a.binary):
+                print('That CLI is unavailable; check PATH or open a new terminal after installing it.')
                 continue
             return a
         print("Please enter a valid number.")
@@ -130,7 +137,13 @@ def _list_sessions() -> list[str]:
 def _create_session(name: str, agent_cls) -> bool:
     """Create a detached tmux session and launch the agent's interactive CLI inside it, with the
     flag that lets the bridge drive it unattended (no per-command approval prompt)."""
-    launch = " ".join(agent_cls.tui_launch())
+    executable = _find_binary(agent_cls.binary)
+    if not executable:
+        print('Agent CLI is unavailable; no session created.')
+        return False
+    launch = shlex.join([executable, *agent_cls.tui_launch()[1:]])
+    if not _yes(f"Create {agent_cls.label} session '{name}' with {executable}?", default_yes=False):
+        return False
     try:
         subprocess.run(["tmux", "new-session", "-d", "-s", name], check=True, timeout=10)
         if launch:
@@ -148,7 +161,9 @@ def _choose_session(agent_cls) -> str:
     if not _tmux():
         print("  ⚠️  tmux isn't installed. Attach mode drives a tmux session — install tmux first.")
         return _ask("tmux session name to use anyway", "main")
-    sessions = _list_sessions()
+    sessions = [s for s in _list_sessions()
+                if (found := _detect_agent_in_session(s)) and found.name == agent_cls.name]
+    print(f"  Showing only sessions identified as {agent_cls.label}.")
     for i, s in enumerate(sessions, 1):
         print(f"  {i}) {s}")
     print(f"  n) create a NEW session and launch {agent_cls.label} in it")
@@ -179,7 +194,7 @@ def _enter_token() -> tuple[str, dict]:
             print(f"  ✓ token valid — bot is @{me.get('username')}")
             return token, me
         except TelegramError as e:
-            print(f"  ✗ rejected by Telegram: {e}")
+            print(f"  ✗ {str(e).replace(token, '[REDACTED]')}")
 
 
 def _capture_owner_id(token: str, bot_username: str) -> int | None:
@@ -206,25 +221,41 @@ def _capture_owner_id(token: str, bot_username: str) -> int | None:
 
 
 # ---------------------------------------------------------------- Claude Stop hook
-def _register_claude_hook() -> None:
-    """Add the end-of-turn Stop hook to ~/.claude/settings.json (idempotent, non-destructive)."""
-    settings = Path.home() / ".claude" / "settings.json"
-    cmd = f"{sys.executable} -m agent2telegram.stop_hook"
-    try:
-        data = json.loads(settings.read_text("utf-8")) if settings.exists() else {}
-        hooks = data.setdefault("hooks", {}).setdefault("Stop", [])
-        already = json.dumps(hooks).find("agent2telegram.stop_hook") != -1
-        if not already:
-            hooks.append({"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 15}]})
-            settings.parent.mkdir(parents=True, exist_ok=True)
-            settings.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        print(f"  ✓ Stop hook registered in {settings}")
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"  ⚠️  Couldn't auto-register the Stop hook ({e}). Add this to {settings} under "
-              f'hooks.Stop manually:\n      {{"type":"command","command":"{cmd}"}}')
+def _register_claude_hook(cfg=None, path=None) -> None:
+    from .claude_hooks import register
+    result = register(cfg, path)
+    print(f"  {'⚠️' if result == 'error' else '✓'} Claude Stop hook: {result}.")
+    if result == 'registered':
+        print('  Resume the same Claude session to load the new hook.')
 
 
 # ---------------------------------------------------------------- run
+def _start_bridge(path, state):
+    """One startup path for both wizards; register only a surviving process."""
+    from .monitoring import register_bridge
+    state.mkdir(parents=True, exist_ok=True)
+    log = state/'run.log'
+    env = dict(os.environ)
+    # Preserve clone installs even when the supervisor starts in another cwd.
+    source = str(Path(__file__).resolve().parent.parent)
+    env['PYTHONPATH'] = os.pathsep.join(filter(None, (source, env.get('PYTHONPATH'))))
+    env['AGENT2TELEGRAM_CONFIG'] = str(path.absolute())
+    try:
+        with log.open('a') as output:
+            child = subprocess.Popen([sys.executable, '-m', 'agent2telegram', 'run', '--config', str(path.absolute())],
+                env=env, stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.5)
+        if child.poll() is not None:
+            print(f'  Bridge exited during startup; check {log}. Monitoring registration skipped.')
+            return False
+    except OSError:
+        print(f'  Bridge startup failed; check {log}.')
+        return False
+    print(f'  ✓ bridge process started – logs at {log}')
+    register_bridge(path, state, env)
+    return True
+
+
 def run() -> int:
     print("=== Agent2Telegram setup ===")
     existing = config_path()
@@ -249,6 +280,7 @@ def run() -> int:
         origin_prefix="[TG] ",
         progress_marker="[TG]",
         bot_username=me.get("username", ""),
+        state_dir=str(state),
     )
     if _yes("\nEnable voice messages via ElevenLabs Scribe?"):
         cfg.elevenlabs_api_key = _ask_secret("ElevenLabs API key (hidden)")
@@ -259,21 +291,17 @@ def run() -> int:
     if agent_cls.name == "codex":
         print("  ✓ Codex needs no hook — turn boundaries come from its rollout log.")
     elif agent_cls.name == "claude-code":
-        _register_claude_hook()
+        _register_claude_hook(cfg, path)
 
     if not cfg.allowed_user_ids:
         print("⚠️  No authorized user — add your id to 'allowed_user_ids' before using the bot.")
     # Just start it — no prompt. Asking "start now? (y/N)" only confuses people (esp. anyone
     # used to a Windows installer that simply finishes). The bridge belongs running.
     print("\nAll set! Starting the bridge in the background…")
-    log = state / "run.log"
-    state.mkdir(parents=True, exist_ok=True)
-    subprocess.Popen([sys.executable, "-m", "agent2telegram", "run"],
-                     stdout=open(log, "a"), stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
-    print(f"  ✓ running — logs at {log}")
+    if not _start_bridge(path, state):
+        return 1
     print(f"  Message @{me.get('username')} on Telegram to test it.")
-    print("  (Stop it anytime with:  python3 -m agent2telegram uninstall)")
+    print("  (Stop it anytime with:  agent2telegram uninstall)")
     return 0
 
 
@@ -329,7 +357,6 @@ def _detect_agent_in_session(session: str):
     """Which supported agent is actually running inside *session* — so we don't ask again after
     the user already picked the session. Walks the session's pane process subtree and matches the
     adapter binaries. Returns the adapter class, or None if it can't tell."""
-    import re
     try:
         panes = subprocess.run(["tmux", "list-panes", "-t", session, "-F", "#{pane_pid}"],
                                capture_output=True, text=True, timeout=5).stdout.split()
@@ -338,7 +365,11 @@ def _detect_agent_in_session(session: str):
         return None
     if not pane_pids:
         return None
-    ps = subprocess.run(["ps", "-eo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    try:
+        ps = subprocess.run(["ps", "-eo", "pid=,ppid=,command="], capture_output=True,
+                            text=True, check=True, timeout=5).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
     children: dict[int, list[int]] = {}
     cmd: dict[int, str] = {}
     for line in ps.splitlines():
@@ -359,16 +390,29 @@ def _detect_agent_in_session(session: str):
         if p in cmd:
             cmds.append(cmd[p])
         stack.extend(children.get(p, []))
-    # Match each command on its own (so the regex's ^ anchor is per-command, not lost in a join),
-    # and anchor the binary only at start-of-string or a path '/', with no trailing anchor — so it
-    # also catches node-wrapper forms like '/.../claude-code/cli.js'.
+    # Match executables, never prompt text, cwd or arbitrary later arguments.
+    binaries = set()
+    for command in cmds:
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            continue
+        if not argv:
+            continue
+        binary = Path(argv[0]).name
+        if binary in ('node', 'nodejs') and len(argv) > 1:
+            path = Path(argv[1])
+            binary = path.stem
+            if path.name == 'cli.js' and 'claude-code' in path.parts:
+                binary = 'claude'
+        binaries.add(binary)
+    matches = []
     for cls in adapters.available():
         if cls.name not in ATTACH_SUPPORTED or not cls.binary:
             continue
-        pat = re.compile(rf"(?:^|/){re.escape(cls.binary)}")
-        if any(pat.search(c) for c in cmds):
-            return cls
-    return None
+        if cls.binary in binaries:
+            matches.append(cls)
+    return matches[0] if len(matches) == 1 else None
 
 
 def connect(name: str | None = None) -> int:
@@ -422,6 +466,7 @@ def connect(name: str | None = None) -> int:
         progress_marker="[TG]",
         claude_session_id=(_claude_session_id_for(session) if agent_cls.name == "claude-code" else ""),
         bot_username=me.get("username", ""),
+        state_dir=str(state),
     )
     path = save(cfg, cfg_path)
     print(f"\n✓ Saved bridge config to {path} (permissions 0600).")
@@ -429,7 +474,7 @@ def connect(name: str | None = None) -> int:
     if agent_cls.name == "codex":
         print("  ✓ Codex needs no hook — turn boundaries come from its rollout log.")
     elif agent_cls.name == "claude-code":
-        _register_claude_hook()
+        _register_claude_hook(cfg, path)
         if not cfg.claude_session_id:
             print("  ⚠️  Couldn't pin this session's id yet (talk to the agent once, then it'll "
                   "route turn-end signals precisely). It still works meanwhile.")
@@ -437,12 +482,8 @@ def connect(name: str | None = None) -> int:
     if not cfg.allowed_user_ids:
         print("⚠️  No authorized user — add your id to 'allowed_user_ids' before using the bot.")
     print(f"\nAll set! Starting the bridge for '{session}' in the background…")
-    state.mkdir(parents=True, exist_ok=True)
-    log = state / "run.log"
-    subprocess.Popen([sys.executable, "-m", "agent2telegram", "run", "--config", str(path)],
-                     stdout=open(log, "a"), stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
-    print(f"  ✓ running — logs at {log}")
+    if not _start_bridge(path, state):
+        return 1
     print(f"  Message @{me.get('username')} on Telegram to test it.")
     print("  Keep it alive across reboots with your process supervisor "
           "(systemd, launchd — see `agent2telegram service`).")
@@ -452,7 +493,7 @@ def connect(name: str | None = None) -> int:
 def set_elevenlabs(config: str | None = None) -> int:
     """`agent2telegram set-elevenlabs` — add/replace the ElevenLabs API key on an EXISTING bridge
     config (enables voice-message transcription), then restart the running bridge(s) so it applies.
-    The key is entered with the same masked prompt as the bot token (first chars shown, rest as *)."""
+    The key is entered with the same fully masked prompt as the bot token."""
     import os
     if config:
         os.environ["AGENT2TELEGRAM_CONFIG"] = config
@@ -508,12 +549,17 @@ def set_elevenlabs(config: str | None = None) -> int:
         from . import updater
         bridges = updater._running_bridges()
         if bridges:
-            n = updater._restart(bridges, updater._src())
+            src = updater._src()
+            n = updater._restart(updater._plan_restarts(bridges, src), src)
             print(f"  ✓ Restarted {n} bridge(s) — voice messages now transcribe via ElevenLabs.")
+            if n < len(bridges):
+                print(f"\n  ⚠ {len(bridges) - n} bridge(s) NOT restarted - they keep the OLD key until restarted.")
         else:
             print("  (no running bridge found — start it and the key will be picked up).")
     except Exception as e:
-        print(f"  (restart skipped: {e}) — restart the bridge manually to apply the key.")
+        # Loud: a quiet note here left bridges on the old key and voice notes failed with 401.
+        print(f"\n  ⚠ BRIDGES NOT RESTARTED ({e}).")
+        print("    They still use the OLD key until restarted - restart them now to apply it.")
     return 0
 
 

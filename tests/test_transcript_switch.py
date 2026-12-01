@@ -1,7 +1,7 @@
 """Adopting a transcript must never replay its history as the current answer (2026-09-04).
 
-Sol's bridge followed a sibling agent's rollout for ten minutes (both agents run from the same
-cwd), jumped back to Sol's own rollout when the owner wrote "jsi tam?", started at byte 0 and
+A bridge followed a sibling agent's rollout for ten minutes (both agents run from the same
+cwd), jumped back to its own rollout when the owner wrote "hello?", started at byte 0 and
 forwarded 22 old messages as the reply. Two guards below: the session's OWN rollout wins over
 anything cwd/mtime can suggest, and a freshly adopted transcript is read only from the current
 turn onwards.
@@ -30,7 +30,7 @@ def _codex_bridge(tmpdir):
     b._turn_active = threading.Event()
     b._turn_from_tg = True
     b._sent_keys = set()
-    b._last_resolve = 0.0
+    b._last_resolve = time.monotonic() - 10.0   # not 0.0: time.monotonic() may start near 0 at process start (Apple Python 3.9), the 3 s guard would skip the re-resolve
     b._tpos = 0
     b._turn_tpos = 0
     return b
@@ -79,7 +79,7 @@ class SwitchingTranscript(unittest.TestCase):
             p = Path(d) / "rollout-x.jsonl"
             now = time.time()
             lines = [_user("[TG] old", now - 900), _assistant("old answer", now - 890),
-                     _user("[TG] jsi tam?", now - 1), _assistant("Ahoj, jsem tady.", now)]
+                     _user("[TG] are you there?", now - 1), _assistant("Hello, I'm here.", now)]
             p.write_text("\n".join(lines) + "\n", "utf-8")
             b._turn_active.set()
             b._turn_started_wall = now - 1.5
@@ -91,7 +91,7 @@ class SwitchingTranscript(unittest.TestCase):
                 f.seek(b._tpos)
                 rest = f.read().decode("utf-8")
             self.assertNotIn("old answer", rest)
-            self.assertIn("Ahoj, jsem tady.", rest)
+            self.assertIn("Hello, I'm here.", rest)
 
     def test_mid_turn_with_nothing_new_yet_starts_at_the_end(self):
         with tempfile.TemporaryDirectory() as d:

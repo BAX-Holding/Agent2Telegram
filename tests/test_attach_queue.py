@@ -200,6 +200,28 @@ class AttachInboundTests(unittest.TestCase):
         self.assertIn("timed out", b.tg.sent[0][1])
         self.assertFalse(b._turn_text_sent)
 
+    def test_silent_voice_note_gets_its_own_message_not_error(self):
+        b = _bridge()
+        b.cfg.elevenlabs_api_key = "fake-key"
+        b._turn_text_sent = False
+        orig = stt.transcribe
+
+        def empty_transcribe(*_a, **_kw):
+            raise stt.EmptyTranscript("transcription returned no text")
+
+        stt.transcribe = empty_transcribe
+        try:
+            with self.assertLogs("agent2telegram.attach", level="WARNING") as logs:
+                b._handle(_voice())
+        finally:
+            stt.transcribe = orig
+
+        self.assertEqual(b._session.injected, [])
+        self.assertEqual(len(b.tg.sent), 1)
+        self.assertIn("couldn't hear any speech", b.tg.sent[0][1])
+        self.assertFalse(any(r.startswith("ERROR") for r in logs.output))
+        self.assertFalse(b._turn_text_sent)
+
     def test_poll_thread_does_not_block_on_slow_stt(self):
         with tempfile.TemporaryDirectory() as d:
             b = _bridge(d)
@@ -433,33 +455,34 @@ class InboundLogLineTests(unittest.TestCase):
                 b._handle_update_once(upd, 0)
             return [r.getMessage() for r in cm.records if r.getMessage().startswith("IN  ")]
 
-    def test_reply_context_and_preview_are_not_swapped(self):
+    def test_reply_id_and_message_fingerprint_preserve_correlation_without_content(self):
+        import hashlib
         upd = {
             "update_id": 1,
             "message": {
                 "message_id": 1, "from": {"id": 7}, "chat": {"id": 7},
                 "text": "fix this",
-                "reply_to_message": {"text": "daily report: 2 failures"},
+                "reply_to_message": {"message_id": 88, "text": "daily report: 2 failures"},
             },
         }
         lines = self._log_inbound(upd)
         self.assertTrue(lines, "the arrival of a message was not logged at all")
         line = lines[0]
-        self.assertIn("reply_to='daily report: 2 failures'", line,
-                      f"reply_to must carry the QUOTED message, got: {line}")
-        self.assertTrue(line.rstrip().endswith("'fix this'"),
-                        f"the line must end with the message itself, got: {line}")
+        self.assertIn("reply_to_id=88", line)
+        self.assertIn("message_id=1", line)
+        self.assertIn("sha256=" + hashlib.sha256(b"fix this").hexdigest()[:8], line)
+        self.assertNotIn("daily report: 2 failures", line)
+        self.assertNotIn("fix this", line)
 
 
 class ReactionDedupTests(unittest.TestCase):
-    """Jedno ❤️ nesmí vyvolat šest odpovědí.
+    """One reaction must not trigger six replies.
 
-    2026-08-26 poslal Telegram tutéž reakci jako šest samostatných updatů během 13 sekund
-    (update_id 36303177-182). Agent na každý odpověděl jednou emoji, takže uživateli přišla
-    salva koček. Reakce je jednoznačně určená trojicí chat + zpráva + emoji.
+    Telegram can redeliver the same reaction as multiple independent updates.
+    A reaction is identified by the combination of chat, message, and emoji.
     """
 
-    def _postav(self):
+    def _build(self):
         b = _bridge()
         b._reaction_seen = {}
         b._injected = []
@@ -473,78 +496,108 @@ class ReactionDedupTests(unittest.TestCase):
             "user": {"id": user}, "chat": {"id": chat}, "message_id": msg_id,
             "new_reaction": [{"type": "emoji", "emoji": emoji}]}}
 
-    def test_sestkrat_stejna_reakce_je_jedna_odpoved(self):
-        b = self._postav()
-        for uid in range(36303177, 36303183):
+    def _removal(self, uid, emoji="❤️", msg_id=20800, chat=1, user=7, new=""):
+        upd = self._upd(uid, emoji=emoji, msg_id=msg_id, chat=chat, user=user)
+        mr = upd["message_reaction"]
+        mr["old_reaction"] = mr.pop("new_reaction")
+        mr["new_reaction"] = [{"type": "emoji", "emoji": new}] if new else []
+        return upd
+
+    def test_six_identical_reactions_produce_one_reply(self):
+        b = self._build()
+        for uid in range(100, 106):
             b._handle(self._upd(uid))
-        self.assertEqual(len(b._injected), 1, f"agent dostal {len(b._injected)} pobídek místo jedné")
+        self.assertEqual(len(b._injected), 1, f"agent received {len(b._injected)} prompts instead of one")
 
-    def test_neuspesny_inject_neotravuje_retry_dedup_cache(self):
-        b = self._postav()
-        vysledky = iter((False, True))
-        b._inject = lambda text: (b._injected.append(text), next(vysledky))[1]
-
-        self.assertFalse(b._handle(self._upd(1)))
-        self.assertTrue(b._handle(self._upd(1)))
-
-        self.assertEqual(len(b._injected), 2,
-                         "durable retry musí po neúspěšném injectu zkusit reakci znovu")
-
-    def test_jina_zprava_projde(self):
-        b = self._postav()
+    def test_reaction_to_another_message_passes(self):
+        b = self._build()
         b._handle(self._upd(1, msg_id=100))
         b._handle(self._upd(2, msg_id=101))
-        self.assertEqual(len(b._injected), 2, "reakce na jinou zprávu se nesmí zahodit")
+        self.assertEqual(len(b._injected), 2, "a reaction to another message must not be dropped")
 
-    def test_jine_emoji_projde(self):
-        b = self._postav()
+    def test_another_emoji_passes(self):
+        b = self._build()
         b._handle(self._upd(1, emoji="❤️"))
         b._handle(self._upd(2, emoji="👍"))
-        self.assertEqual(len(b._injected), 2, "jiné emoji je jiná zpětná vazba")
+        self.assertEqual(len(b._injected), 2, "another emoji is different feedback")
 
-    def test_odstraneni_a_znovupridani_reakce_projde(self):
-        b = self._postav()
-        pridani = self._upd(1)
-        odstraneni = self._upd(2)
-        mr = odstraneni["message_reaction"]
-        mr["old_reaction"] = mr.pop("new_reaction")
-        mr["new_reaction"] = []
+    def test_failed_inject_does_not_poison_the_durable_retry(self):
+        b = self._build()
+        results = iter((False, True, True))
+        b._inject = lambda text: (b._injected.append(text), next(results))[1]
 
-        b._handle(pridani)
-        b._handle(odstraneni)
+        self.assertFalse(b._handle(self._upd(1)))
+        self.assertTrue(b._handle(self._upd(1)))     # the durable inbox retries the same update
+        self.assertEqual(len(b._injected), 2, "the retry after a failed tmux write must be delivered")
+        self.assertTrue(b._handle(self._upd(1)))     # ...but once delivered it is a duplicate
+        self.assertEqual(len(b._injected), 2)
+
+    def test_a_delivery_that_returns_none_still_counts_as_delivered(self):
+        b = self._build()
+        b._inject = lambda text: (b._injected.append(text), None)[1]
+        b._handle(self._upd(1))
+        b._handle(self._upd(2))
+        self.assertEqual(len(b._injected), 1)
+
+    def test_remove_and_re_add_of_the_same_reaction_passes(self):
+        b = self._build()
+        b._handle(self._upd(1))
+        b._handle(self._removal(2))
         b._handle(self._upd(3))
+        self.assertEqual(len(b._injected), 2, "re-adding a removed reaction is new feedback")
 
-        self.assertEqual(len(b._injected), 2,
-                         "po odstranění musí nové přidání stejné reakce projít")
+    def test_removal_does_not_forget_a_different_emoji_or_message(self):
+        b = self._build()
+        b._handle(self._upd(1, emoji="👍"))
+        b._handle(self._removal(2, emoji="❤️"))             # removes a heart, not the thumb
+        b._handle(self._upd(3, emoji="👍"))
+        self.assertEqual(len(b._injected), 1, "a removal of another emoji must not reopen the dedup")
 
-    def test_dva_opravneni_uzivatele_nejsou_duplicitni(self):
-        b = self._postav()
+    def test_changing_the_emoji_reopens_the_old_one(self):
+        b = self._build()
+        b._handle(self._upd(1, emoji="❤️"))
+        b._handle(self._removal(2, emoji="❤️", new="👍"))    # heart replaced by thumb
+        b._handle(self._upd(3, emoji="❤️"))
+        self.assertEqual(len(b._injected), 3)
+
+    def test_two_authorised_users_are_not_duplicates_of_each_other(self):
+        b = self._build()
         b._allowed = {7, 8}
-
         b._handle(self._upd(1, user=7))
         b._handle(self._upd(2, user=8))
+        self.assertEqual(len(b._injected), 2, "each authorised actor's reaction is separate feedback")
+        b._handle(self._upd(3, user=8))
+        self.assertEqual(len(b._injected), 2, "...while a repeat by the same actor is a duplicate")
 
-        self.assertEqual(len(b._injected), 2,
-                         "reakce druhého oprávněného uživatele je samostatná zpětná vazba")
+    def test_an_unauthorised_actor_neither_injects_nor_pollutes_the_cache(self):
+        b = self._build()
+        self.assertTrue(b._handle(self._upd(1, user=99)))
+        self.assertEqual(b._injected, [])
+        self.assertEqual(b._reaction_seen, {})
 
-    def test_po_uplynuti_okna_projde_znovu(self):
-        b = self._postav()
-        b._handle(self._upd(1))
-        klic = list(b._reaction_seen)[0]
-        b._reaction_seen[klic] -= attach_mod.REACTION_DEDUP_S + 1
-        b._handle(self._upd(2))
-        self.assertEqual(len(b._injected), 2, "po vypršení okna má reakce projít")
-
-    def test_okno_pouziva_monotonni_cas(self):
-        b = self._postav()
+    def test_dedup_window_uses_monotonic_time_not_wall_clock(self):
+        b = self._build()
         with mock.patch.object(attach_mod.time, "monotonic", side_effect=(1000.0, 1061.0)):
             b._handle(self._upd(1))
             b._handle(self._upd(2))
-        self.assertEqual(len(b._injected), 2,
-                         "dedup okno se musí řídit monotónním časem")
+        self.assertEqual(len(b._injected), 2, "the window must follow monotonic time")
+        b = self._build()
+        with mock.patch.object(attach_mod.time, "monotonic", return_value=1000.0), \
+                mock.patch.object(attach_mod.time, "time", side_effect=(1.0, 9_999_999.0, 9_999_999.0)):
+            b._handle(self._upd(1))
+            b._handle(self._upd(2))
+        self.assertEqual(len(b._injected), 1, "a wall-clock jump must not reopen the dedup window")
 
-    def test_pamet_neroste_donekonecna(self):
-        b = self._postav()
+    def test_reaction_passes_after_dedup_window(self):
+        b = self._build()
+        b._handle(self._upd(1))
+        key = list(b._reaction_seen)[0]
+        b._reaction_seen[key] -= attach_mod.REACTION_DEDUP_S + 1
+        b._handle(self._upd(2))
+        self.assertEqual(len(b._injected), 2, "a reaction must pass after the window expires")
+
+    def test_memory_does_not_grow_unbounded(self):
+        b = self._build()
         for i in range(700):
             b._handle(self._upd(i, msg_id=i))
         self.assertLessEqual(len(b._reaction_seen), 512)

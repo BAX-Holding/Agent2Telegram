@@ -22,7 +22,9 @@ import logging
 import re
 import shlex
 import shutil
+import os
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +38,15 @@ _STATUS_RE = re.compile(r"^[✻✶✳✢✺✷*]\s")           # spinner/status,
 _BULLET_RE = re.compile(r"^\s*[⏺●○•]\s?")           # assistant output bullet
 
 MAX_TMUX_INJECTION_CHARS = 8000
+# Above this size the text goes in as ONE bracketed paste (tmux load-buffer + paste-buffer -p) instead
+# of a literal send-keys burst. Measured 2026-09-09 against Claude Code: a 1.7 KB message typed with
+# `send-keys -l` reached the agent WITHOUT its first ~1 KB (the routing prefix included) – the TUI's
+# paste detection swallowed the first pty read. A bracketed paste arrives whole; so does chunked typing,
+# but the paste is one atomic operation and keeps the TUI's own "[Pasted text]" handling.
+PASTE_MIN_BYTES = 600
+ENTER_VERIFY_INTERVAL = 0.2
+ENTER_RETRY_TIMEOUT = 2.0
+_INPUT_PROMPT_RE = re.compile(r"^\s*[❯›>] ?(.*)$")
 _SHELL_COMMANDS = {
     "ash", "bash", "csh", "dash", "fish", "ksh", "mksh", "pwsh", "sh", "tcsh", "zsh",
 }
@@ -75,6 +86,33 @@ def sanitize_for_tmux(text: str) -> str:
         if len(out) >= MAX_TMUX_INJECTION_CHARS:
             break
     return "".join(out)
+
+
+def _input_contains_tail(pane: str, text: str) -> bool:
+    """Match only the last input prompt, ignoring whitespace and hard wrapping.
+
+    A submitted message can remain visible in the conversation above an empty
+    prompt. Searching the entire pane would submit it a second time.
+    """
+    tail = "".join(text.split())[-24:]
+    if not tail:
+        return False
+    lines = pane.splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        match = _INPUT_PROMPT_RE.match(lines[index])
+        if match:
+            block = [match.group(1)]
+            for line in lines[index + 1:]:
+                if _SEP_RE.match(line) or line.lstrip().startswith("? for "):
+                    break
+                if not line.strip():
+                    continue
+                if (_STATUS_RE.match(line.lstrip()) or _BULLET_RE.match(line)
+                        or not line[:1].isspace()):
+                    return False
+                block.append(line)
+            return tail in "".join("".join(block).split())
+    return False
 
 
 def _command_name(command: str) -> str:
@@ -233,6 +271,7 @@ class TmuxSession:
                  timeout: int = 600, idle: float = 1.5, settle: float = 0.4,
                  origin_prefix: str = "", signal_file: Path | None = None,
                  boot_wait: float = 2.0,
+                 enter_verify_timeout: float = 8.0,
                  expected_agent_commands: list[str] | tuple[str, ...] | None = None) -> None:
         if shutil.which("tmux") is None:
             raise SessionError("tmux is not installed. Install it first: `sudo apt install tmux` (Debian/Ubuntu) or `brew install tmux` (macOS) — "
@@ -243,6 +282,7 @@ class TmuxSession:
         self._settle = settle
         self._origin = origin_prefix
         self._signal = signal_file
+        self._enter_verify_timeout = enter_verify_timeout
         self._expected_agent_commands = tuple(expected_agent_commands or (agent_argv[:1] if agent_argv else ()))
         cwd.mkdir(parents=True, exist_ok=True)
         if not self._exists():
@@ -282,8 +322,63 @@ class TmuxSession:
             text = f"{self._origin}{text}"
         text = sanitize_for_tmux(text)
         _tmux("send-keys", "-t", self.name, "C-u"); time.sleep(0.05)
-        _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(1.0)
+        if len(text.encode("utf-8")) > PASTE_MIN_BYTES:
+            self._paste(text); time.sleep(1.0)
+        else:
+            _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(1.0)
         _tmux("send-keys", "-t", self.name, "Enter")
+        self._verify_submission(text)
+
+    def _wait_for_submission(self, text: str, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        # Let the TUI render before the first capture. This runs in the same
+        # inbound worker as send-keys, leaving polling and outbound work free.
+        time.sleep(min(ENTER_VERIFY_INTERVAL, timeout / 2))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            pane = _tmux("capture-pane", "-p", "-t", self.name,
+                         timeout=min(1.0, remaining)).stdout
+            if not _input_contains_tail(pane, text):
+                return True
+            # Do not start a new capture after the deadline: an artificial tiny
+            # subprocess timeout there would hide the stuck input instead of retrying.
+            time.sleep(min(ENTER_VERIFY_INTERVAL, max(0.0, deadline - time.monotonic())))
+
+    def _verify_submission(self, text: str) -> None:
+        try:
+            if self._wait_for_submission(text, getattr(self, "_enter_verify_timeout", 8.0)):
+                return
+            # The agent may have exited during the wait. Never send Enter to a shell.
+            ok, _detail = self._pane_ok()
+            if not ok:
+                log.error("enter_not_submitted session=%s reason=unsafe_pane", self.name)
+                return
+            _tmux("send-keys", "-t", self.name, "Enter")
+            log.warning("enter_resend session=%s", self.name)
+            if not self._wait_for_submission(text, ENTER_RETRY_TIMEOUT):
+                log.error("enter_not_submitted session=%s", self.name)
+        except Exception as error:
+            # Verification must not trigger a full reinjection or reset turn tracking.
+            # Exception text can contain message content, so log only its type.
+            log.error("enter_not_submitted session=%s error=%s", self.name, type(error).__name__)
+
+    def _paste(self, text: str) -> None:
+        """Deliver *text* as one bracketed paste (ESC[200~ … ESC[201~) through a private tmux buffer.
+        The TUI then treats it as a single paste and keeps it whole (see PASTE_MIN_BYTES)."""
+        buf = f"a2t-{os.getpid()}-{time.monotonic_ns()}"
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".a2t", delete=False) as fh:
+            fh.write(text)
+            path = fh.name
+        try:
+            _tmux("load-buffer", "-b", buf, path)
+            _tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", self.name)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     def _capture(self) -> str:
         return _tmux("capture-pane", "-p", "-t", self.name, check=False).stdout
@@ -305,7 +400,7 @@ class TmuxSession:
             raise SessionError(f"refusing to inject into tmux session '{self.name}': {detail}")
         text = " ".join(sanitize_for_tmux(text).splitlines())
         _tmux("send-keys", "-t", self.name, "C-u"); time.sleep(0.05)
-        _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(1.0)
+        _tmux("send-keys", "-t", self.name, "-l", "--", text); time.sleep(1.0)   # let the TUI settle the paste
         _tmux("send-keys", "-t", self.name, "Enter")
 
     def send(self, text: str) -> str:

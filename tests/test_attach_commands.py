@@ -50,6 +50,33 @@ class AttachCommandTests(unittest.TestCase):
         self.assertEqual(bridge._session.raw, ["/new"])
         self.assertTrue(any("fresh" in text.lower() for _, text in bridge.tg.sent))
 
+    def test_reset_is_refused_for_an_unmapped_agent_without_injecting(self):
+        bridge = self._bridge("hermes", "x")
+        self.assertTrue(bridge._handle_command("/reset", 123))
+        self.assertEqual(bridge._session.raw, [])
+        self.assertEqual(len(bridge.tg.sent), 1)
+        self.assertIn("not supported", bridge.tg.sent[0][1])
+        self.assertNotIn("fresh", bridge.tg.sent[0][1].lower())
+
+    def test_reset_injection_failure_is_reported_and_never_claims_success(self):
+        bridge = self._bridge("claude-code", "Claudia")
+
+        def boom(text):
+            raise RuntimeError("session gone")
+        bridge._session.inject_raw = boom
+        self.assertTrue(bridge._handle_command("/reset", 123))
+        self.assertEqual(len(bridge.tg.sent), 1)
+        self.assertIn("Could not", bridge.tg.sent[0][1])
+        self.assertNotIn("Fresh", bridge.tg.sent[0][1])
+
+    def test_reset_is_advertised_in_the_command_menu_and_help(self):
+        from agent2telegram.attach import BOT_COMMANDS
+        self.assertEqual([c for c in BOT_COMMANDS if c["command"] == "reset"],
+                         [{"command": "reset", "description": "Start a fresh agent conversation"}])
+        bridge = self._bridge("codex", "x")
+        self.assertTrue(bridge._handle_command("/help", 123))
+        self.assertIn("/reset", bridge.tg.sent[0][1])
+
     def test_inject_raw_does_not_add_origin_prefix_and_checks_pane_owner(self):
         session: Any = object.__new__(TmuxSession)
         session.name = "Claudia"

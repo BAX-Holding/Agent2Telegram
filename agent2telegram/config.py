@@ -7,6 +7,7 @@ written with ``0600`` permissions and never logged.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 from dataclasses import dataclass, field, asdict
@@ -37,6 +38,7 @@ class Config:
     token: str                          # Telegram bot token
     allowed_user_ids: list[int] = field(default_factory=list)   # who may drive the agent
     workdir: str = ""                   # base dir for per-chat working directories
+    state_dir: str = ""                 # explicit opt-in; legacy default/offset stays unchanged
     command: list[str] | None = None    # optional override of the agent's first-turn command
     continue_command: list[str] | None = None   # optional override of the follow-up command
     agent_timeout: int = 600            # seconds before a single agent run is killed
@@ -48,21 +50,38 @@ class Config:
     # ---- persistent "attach" mode (drive an existing live agent session) ----
     mode: str = "oneshot"               # "oneshot" | "attach"
     tmux_session: str = ""              # name of the existing tmux session to drive
+    enter_verify_timeout: float = 8.0   # seconds before retrying a swallowed Enter once
     signal_file: str = ""               # where the Stop hook writes the final answer
     transcript_path: str = ""           # agent transcript to tail for interim updates
     origin_prefix: str = "Telegram:"    # injected before each message; hook forwards only these
+    inbound_sender_label: bool = False  # attach: display sender/chat after origin_prefix
     claude_session_id: str = ""         # guard: only act on this session's transcript
     progress_marker: str = "[tg]"       # lines starting with this are sent live (interim)
     bot_username: str = ""              # the bot's @username (non-secret; for t.me/ deep links)
+    require_mention: bool = False        # groups: only @bot mentions / replies to this bot
+    reply_to_origin_chat: bool = False   # attach: answer in the chat the last authorized message came from
+    group_interim: bool = False          # attach: opt into narration, tool/status bubbles and typing in groups
+    group_only_user_ids: list[int] = field(default_factory=list)   # allowed users accepted ONLY in groups
+    allowed_group_ids: list[int] = field(default_factory=list)     # if set, groups other than these are ignored
+    group_marker: str = ""              # reply starting with this goes to allowed_group_ids[0] (marker stripped)
+    language: str = "en"                # operational notices: en | cs (independent of STT)
+    restart_notice: bool = False         # one startup notice, persisted 30-second cooldown
+    restart_notice_text: str = ""        # optional short literal text, no formatting placeholders
     # Directories the agent may send files FROM (see `file_marker`). Deliberately narrow:
     # the path comes from the agent's own reply text, so a wide allowlist would turn a
     # prompt-injection into file exfiltration. Empty list = the default outbox only.
     outbox_dirs: list[str] = field(default_factory=list)
     file_marker: str = "[tg-file]"       # lines like `[tg-file] /path/clip.mp4` upload that file
+    # Attach mode, Claude Code: show work that runs outside a Telegram turn — running sub-agents
+    # (one message edited in place) and tool calls of turns not started from Telegram (e.g. a
+    # background-task notification). Off by default: it adds messages to the owner's chat.
+    background_progress: bool = False
+    background_edit_interval: float = 10.0   # min seconds between edits of the progress message
+    background_stale_after: float = 300.0    # silent this long → progress is dropped/deleted
 
     def path_outbox(self) -> Path:
         """Default place to put files meant for Telegram."""
-        return _state_dir() / "outbox"
+        return _state_dir(self) / "outbox"
 
     def allowed_outbox_dirs(self) -> list[Path]:
         """Resolved allowlist. The default outbox is always in, extra dirs come from config."""
@@ -75,10 +94,45 @@ class Config:
         return dirs
 
     def path_workdir(self) -> Path:
-        base = Path(self.workdir).expanduser() if self.workdir else (_state_dir() / "chats")
+        base = Path(self.workdir).expanduser() if self.workdir else (_state_dir(self) / "chats")
         return base
 
     def validate(self) -> None:
+        if (isinstance(self.enter_verify_timeout, bool)
+                or not isinstance(self.enter_verify_timeout, (int, float))
+                or not math.isfinite(self.enter_verify_timeout) or self.enter_verify_timeout <= 0):
+            raise ConfigError("'enter_verify_timeout' must be a positive finite number.")
+        if not isinstance(self.state_dir, str) or (self.state_dir and not Path(self.state_dir).expanduser().is_absolute()):
+            raise ConfigError("'state_dir' must be an absolute path or empty.")
+        if type(self.inbound_sender_label) is not bool:
+            raise ConfigError("'inbound_sender_label' must be a boolean.")
+        if not isinstance(self.require_mention, bool):
+            raise ConfigError("'require_mention' must be a boolean.")
+        if type(self.reply_to_origin_chat) is not bool:
+            raise ConfigError("'reply_to_origin_chat' must be a boolean.")
+        if type(self.group_interim) is not bool:
+            raise ConfigError("'group_interim' must be a boolean.")
+        owner = self.allowed_user_ids[0] if self.allowed_user_ids else None
+        if (not isinstance(self.group_only_user_ids, list)
+                or any(type(i) is not int or i not in self.allowed_user_ids or i == owner
+                       for i in self.group_only_user_ids)):
+            raise ConfigError("'group_only_user_ids' must list allowed users other than the owner.")
+        if (not isinstance(self.allowed_group_ids, list)
+                or any(type(i) is not int or i >= 0 for i in self.allowed_group_ids)):
+            raise ConfigError("'allowed_group_ids' must be a list of negative chat ids.")
+        if type(self.restart_notice) is not bool:
+            raise ConfigError("'restart_notice' must be a boolean.")
+        if type(self.background_progress) is not bool:
+            raise ConfigError("'background_progress' must be a boolean.")
+        for name in ("background_edit_interval", "background_stale_after"):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+                raise ConfigError(f"'{name}' must be a positive number.")
+        if self.language not in ('en', 'cs'):
+            raise ConfigError("'language' must be 'en' or 'cs'.")
+        if (not isinstance(self.restart_notice_text, str) or len(self.restart_notice_text) > 200
+                or any(ord(c) < 32 for c in self.restart_notice_text)):
+            raise ConfigError("'restart_notice_text' must be a single line of at most 200 characters.")
         if not self.agent or not isinstance(self.agent, str):
             raise ConfigError("Missing 'agent' (choose: claude-code, codex, generic).")
         if not self.token or _TOKEN_HINT not in self.token:
@@ -125,12 +179,14 @@ def _state_dir(cfg=None) -> Path:
     env, a single install runs one bot) — while breaking upgrades of a running install: a fresh
     empty per-bot directory means the offset resets → the whole Telegram backlog replays and the
     durable queue in the old path is orphaned. A safe old→new migration is impossible from the
-    data (you can't tell which bot a shared directory belonged to). Failing loud via the lock is
-    simpler and safer. `cfg` stays in the signature for callers but no longer enters the path.
+    data (you can't tell which bot a shared directory belonged to). New wizard configs carry
+    an explicit state_dir, while older configs keep their exact previous path and offset.
     """
     env = os.environ.get("AGENT2TELEGRAM_STATE")
     if env:
         return Path(env).expanduser()
+    if cfg is not None and getattr(cfg, 'state_dir', ''):
+        return Path(cfg.state_dir).expanduser()
     return Path.home() / ".local" / "state" / "agent2telegram"
 
 
@@ -142,7 +198,7 @@ def load(path: Path | None = None) -> Config:
     p = path or config_path()
     if not p.exists():
         raise ConfigError(
-            f"No config at {p}. Run 'python -m agent2telegram setup' first."
+            f"No config at {p}. Run 'agent2telegram setup' first."
         )
     try:
         raw = json.loads(p.read_text("utf-8"))

@@ -15,7 +15,7 @@ class ExplicitTranscriptDirectoryTests(unittest.TestCase):
         bridge = object.__new__(AttachBridge)
         bridge.cfg = Config(agent="codex", token="1:2", allowed_user_ids=[7], tmux_session="Ari", transcript_path=str(transcript_path))
         bridge._transcript = current
-        bridge._last_resolve = 0.0
+        bridge._last_resolve = time.monotonic() - 10.0   # not 0.0: monotonic() may be near 0 right after boot
         bridge._turn_active = threading.Event()
         bridge._tpos = current.stat().st_size
         bridge._turn_tpos = 12_345
@@ -52,6 +52,34 @@ class ExplicitTranscriptDirectoryTests(unittest.TestCase):
             self.assertEqual(pinned, bridge._transcript)
             self.assertEqual(pinned.stat().st_size, bridge._tpos)
             self.assertEqual(12_345, bridge._turn_tpos)
+
+    def test_claude_explicit_directory_follows_a_new_transcript_without_tmux(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old = root / "old.jsonl"
+            old.write_text("{}\n", encoding="utf-8")
+            bridge = self._bridge(root, old)
+            bridge.cfg = Config(agent="claude-code", token="1:2", allowed_user_ids=[7],
+                                tmux_session="Claudia", transcript_path=str(root))
+            bridge._session_cwd = lambda: None
+            new = root / "new.jsonl"
+            new.write_text("{}\n", encoding="utf-8")
+            future = time.time() + 2
+            os.utime(new, (future, future))
+            bridge._maybe_reresolve()
+            self.assertEqual(new, bridge._transcript)
+
+    def test_explicit_path_that_does_not_exist_yet_is_not_treated_as_a_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            current = root / "current.jsonl"
+            current.write_text("{}\n", encoding="utf-8")
+            bridge = self._bridge(root / "not-created-yet.jsonl", current)
+            other = root / "other.jsonl"
+            other.write_text("{}\n", encoding="utf-8")
+            os.utime(other, (time.time() + 2, time.time() + 2))
+            bridge._maybe_reresolve()
+            self.assertEqual(current, bridge._transcript)
 
 
 if __name__ == "__main__":
