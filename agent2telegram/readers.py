@@ -154,7 +154,8 @@ class ClaudeCodeReader:
     def user_text(self, rec: dict) -> str | None:
         if rec.get("type") != "user" or self._is_tool_result(rec) or self._is_harness_record(rec):
             return None
-        return _text_of(rec.get("message", {}).get("content"))
+        text = _text_of(rec.get("message", {}).get("content"))
+        return None if self._is_internal_continuation(text) else text
 
     def parse(self, rec: dict):
         typ = rec.get("type")

@@ -85,6 +85,27 @@ class ClaudeStopHookTests(unittest.TestCase):
         self.assertEqual(signal, "/tmp/claudia/answer.txt")
         self.assertEqual(turn["transcript_path"], "/work/parent-session/parent.jsonl")
 
+    def test_parent_stop_after_task_notification_keeps_real_prompt_identity(self):
+        records = [
+            {"type": "user", "uuid": "telegram-prompt",
+             "message": {"content": [{"type": "text", "text": "[TG] research this"}]}},
+            {"type": "assistant", "uuid": "background-result",
+             "message": {"content": [{"type": "text", "text": "partial"}]}},
+            {"type": "user", "uuid": "task-notification",
+             "message": {"content": [{"type": "text",
+                                      "text": "<task-notification><task-id>abc</task-id></task-notification>"}]}},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            transcript = Path(td) / "parent.jsonl"
+            transcript.write_text("".join(json.dumps(record) + "\n" for record in records),
+                                  encoding="utf-8")
+            cfg = {"signal_file": str(Path(td) / "answer.txt"), "claude_session_id": ""}
+            mark, _ = self._run_hook(str(transcript), cfg)
+
+        mark.assert_called_once()
+        _signal, turn = mark.call_args.args
+        self.assertEqual(turn["user_uuid"], "telegram-prompt")
+
     def test_subagent_stop_is_ignored_even_for_a_guarded_or_stale_bridge(self):
         sub = "/work/parent-session/subagents/agent-child.jsonl"
         for cfg in ({"signal_file": "/tmp/c/answer.txt", "claude_session_id": "parent-session"},
