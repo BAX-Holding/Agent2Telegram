@@ -216,7 +216,7 @@ class ClaudeHookTests(unittest.TestCase):
             b.tg.send_message.assert_called_once()
 
     def test_stale_typing_stops_but_late_reply_keeps_original_chat(self):
-        from test_late_answer import _bridge, _assistant
+        from tests.test_late_answer import _bridge, _assistant
         b = _bridge(self.root)
         b._turn_active.set(); b._claude_hook_ready = False
         b._turn_end = self.root / 'state/turn_end'
@@ -235,7 +235,7 @@ class ClaudeHookTests(unittest.TestCase):
 
     def test_cross_chat_silence_does_not_claim_busy_or_release_owner(self):
         from agent2telegram import attach
-        from test_reply_binding import make_bridge, msg, OWNER, OTHER, GROUP
+        from tests.test_reply_binding import make_bridge, msg, OWNER, OTHER, GROUP
         b = make_bridge(self.root)
         b.cfg.group_interim = True  # preserve coverage of the optional cross-chat notice
         b._turn_active.set(); b._claude_hook_ready = False
@@ -256,7 +256,7 @@ class ClaudeHookTests(unittest.TestCase):
         self.assertEqual(b._owner_chat, GROUP)
 
     def test_observed_marker_confirms_hook_without_waiting_for_silence(self):
-        from test_late_answer import _bridge
+        from tests.test_late_answer import _bridge
         b = _bridge(self.root); b._claude_hook_ready = False
         b._turn_active.set(); b._turn_end = self.root / 'turn_end'; b._turn_end.touch()
         b._stop = Mock(); b._stop.is_set.side_effect = [False, True]

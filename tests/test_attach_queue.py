@@ -4,6 +4,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent2telegram import attach as attach_mod
 from agent2telegram import stt
@@ -490,10 +491,17 @@ class ReactionDedupTests(unittest.TestCase):
         b._turn_active = threading.Event()
         return b
 
-    def _upd(self, uid, emoji="❤️", msg_id=20800, chat=1):
+    def _upd(self, uid, emoji="❤️", msg_id=20800, chat=1, user=7):
         return {"update_id": uid, "message_reaction": {
-            "user": {"id": 7}, "chat": {"id": chat}, "message_id": msg_id,
+            "user": {"id": user}, "chat": {"id": chat}, "message_id": msg_id,
             "new_reaction": [{"type": "emoji", "emoji": emoji}]}}
+
+    def _removal(self, uid, emoji="❤️", msg_id=20800, chat=1, user=7, new=""):
+        upd = self._upd(uid, emoji=emoji, msg_id=msg_id, chat=chat, user=user)
+        mr = upd["message_reaction"]
+        mr["old_reaction"] = mr.pop("new_reaction")
+        mr["new_reaction"] = [{"type": "emoji", "emoji": new}] if new else []
+        return upd
 
     def test_six_identical_reactions_produce_one_reply(self):
         b = self._build()
@@ -512,6 +520,73 @@ class ReactionDedupTests(unittest.TestCase):
         b._handle(self._upd(1, emoji="❤️"))
         b._handle(self._upd(2, emoji="👍"))
         self.assertEqual(len(b._injected), 2, "another emoji is different feedback")
+
+    def test_failed_inject_does_not_poison_the_durable_retry(self):
+        b = self._build()
+        results = iter((False, True, True))
+        b._inject = lambda text: (b._injected.append(text), next(results))[1]
+
+        self.assertFalse(b._handle(self._upd(1)))
+        self.assertTrue(b._handle(self._upd(1)))     # the durable inbox retries the same update
+        self.assertEqual(len(b._injected), 2, "the retry after a failed tmux write must be delivered")
+        self.assertTrue(b._handle(self._upd(1)))     # ...but once delivered it is a duplicate
+        self.assertEqual(len(b._injected), 2)
+
+    def test_a_delivery_that_returns_none_still_counts_as_delivered(self):
+        b = self._build()
+        b._inject = lambda text: (b._injected.append(text), None)[1]
+        b._handle(self._upd(1))
+        b._handle(self._upd(2))
+        self.assertEqual(len(b._injected), 1)
+
+    def test_remove_and_re_add_of_the_same_reaction_passes(self):
+        b = self._build()
+        b._handle(self._upd(1))
+        b._handle(self._removal(2))
+        b._handle(self._upd(3))
+        self.assertEqual(len(b._injected), 2, "re-adding a removed reaction is new feedback")
+
+    def test_removal_does_not_forget_a_different_emoji_or_message(self):
+        b = self._build()
+        b._handle(self._upd(1, emoji="👍"))
+        b._handle(self._removal(2, emoji="❤️"))             # removes a heart, not the thumb
+        b._handle(self._upd(3, emoji="👍"))
+        self.assertEqual(len(b._injected), 1, "a removal of another emoji must not reopen the dedup")
+
+    def test_changing_the_emoji_reopens_the_old_one(self):
+        b = self._build()
+        b._handle(self._upd(1, emoji="❤️"))
+        b._handle(self._removal(2, emoji="❤️", new="👍"))    # heart replaced by thumb
+        b._handle(self._upd(3, emoji="❤️"))
+        self.assertEqual(len(b._injected), 3)
+
+    def test_two_authorised_users_are_not_duplicates_of_each_other(self):
+        b = self._build()
+        b._allowed = {7, 8}
+        b._handle(self._upd(1, user=7))
+        b._handle(self._upd(2, user=8))
+        self.assertEqual(len(b._injected), 2, "each authorised actor's reaction is separate feedback")
+        b._handle(self._upd(3, user=8))
+        self.assertEqual(len(b._injected), 2, "...while a repeat by the same actor is a duplicate")
+
+    def test_an_unauthorised_actor_neither_injects_nor_pollutes_the_cache(self):
+        b = self._build()
+        self.assertTrue(b._handle(self._upd(1, user=99)))
+        self.assertEqual(b._injected, [])
+        self.assertEqual(b._reaction_seen, {})
+
+    def test_dedup_window_uses_monotonic_time_not_wall_clock(self):
+        b = self._build()
+        with mock.patch.object(attach_mod.time, "monotonic", side_effect=(1000.0, 1061.0)):
+            b._handle(self._upd(1))
+            b._handle(self._upd(2))
+        self.assertEqual(len(b._injected), 2, "the window must follow monotonic time")
+        b = self._build()
+        with mock.patch.object(attach_mod.time, "monotonic", return_value=1000.0), \
+                mock.patch.object(attach_mod.time, "time", side_effect=(1.0, 9_999_999.0, 9_999_999.0)):
+            b._handle(self._upd(1))
+            b._handle(self._upd(2))
+        self.assertEqual(len(b._injected), 1, "a wall-clock jump must not reopen the dedup window")
 
     def test_reaction_passes_after_dedup_window(self):
         b = self._build()

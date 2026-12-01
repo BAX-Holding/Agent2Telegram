@@ -210,7 +210,7 @@ class TurnStartOffsetSurvivesANewTranscript(unittest.TestCase):
             b._last_resolve = time.monotonic() - 10.0   # not 0.0: on this Python time.monotonic() starts near 0 at process start, and the 3 s guard would skip the re-resolve
             new_path = Path(d) / "new.jsonl"
             new_path.write_text(_assistant("t1", "x") + "\n", "utf-8")
-            b._resolve_transcript = lambda: new_path
+            b._newest_claude_for_cwd = lambda cwd: new_path
             b._session_cwd = lambda: str(Path(d))
             b._maybe_reresolve()
             self.assertEqual(b._transcript, new_path, "the switch itself did not happen")

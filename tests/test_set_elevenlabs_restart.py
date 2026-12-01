@@ -24,7 +24,6 @@ class SetElevenLabsRestart(unittest.TestCase):
                  patch.object(wizard, '_ask_secret', return_value='sk_' + 'a' * 40), \
                  patch.object(stt, 'looks_like_api_key', return_value=True), \
                  patch('builtins.input', return_value='cs'), \
-                 patch.object(wizard, '_also_configure_hermes'), \
                  patch.object(updater, '_running_bridges', return_value=[('123', str(path))]), \
                  patch.object(updater, '_plan_restarts', return_value=[plan]) as planned, \
                  patch.object(updater, '_restart', return_value=1) as restart, \
